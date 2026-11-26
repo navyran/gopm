@@ -25,7 +25,7 @@ _testmain.go
 
 dist/
 output/
-gosuv
+gopm
 bindata_assetfs.go
 assets_vfsdata.go
 

@@ -23,16 +23,16 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/qiniu/log"
 	_ "github.com/shurcooL/vfsgen"
-	"github.com/soopsio/gosuv/gops"
+	"github.com/navyran/gopm/gops"
 	"github.com/soopsio/kexec"
 )
 
-var defaultGosuvDir string
+var defaultGopmDir string
 
 func init() {
-	defaultGosuvDir = os.Getenv("GOSUV_HOME_DIR")
-	if defaultGosuvDir == "" {
-		defaultGosuvDir = filepath.Join(UserHomeDir(), ".gosuv")
+	defaultGopmDir = os.Getenv("GOPM_HOME_DIR")
+	if defaultGopmDir == "" {
+		defaultGopmDir = filepath.Join(UserHomeDir(), ".gopm")
 	}
 	http.Handle("/res/", http.StripPrefix("/res/", http.FileServer(Assets))) // http.StripPrefix("/res/", Assets))
 }
@@ -293,7 +293,7 @@ func (s *Supervisor) hShutdown(w http.ResponseWriter, r *http.Request) {
 	s.Close()
 	s.renderJSON(w, JSONResponse{
 		Status: 0,
-		Value:  "gosuv server has been shutdown",
+		Value:  "gopm server has been shutdown",
 	})
 	go func() {
 		time.Sleep(500 * time.Millisecond)
@@ -649,7 +649,7 @@ func (s *Supervisor) AutoStartPrograms() {
 
 func newSupervisorHandler() (suv *Supervisor, hdlr http.Handler, err error) {
 	suv = &Supervisor{
-		ConfigDir: filepath.Join(defaultGosuvDir, "conf"),
+		ConfigDir: filepath.Join(defaultGopmDir, "conf"),
 		pgMap:     make(map[string]Program, 0),
 		procMap:   make(map[string]*Process, 0),
 		eventB:    NewWriteBroadcaster(4 * 1024),

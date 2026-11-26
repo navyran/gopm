@@ -65,7 +65,7 @@ func actionStartServer(c *cli.Context) error {
 			fmt.Println("server is already running")
 			return nil
 		}
-		logPath := filepath.Join(defaultGosuvDir, "gosuv.log")
+		logPath := filepath.Join(defaultGopmDir, "gopm.log")
 		logFd, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 		if err != nil {
 			log.Fatalf("create file %s failed: %v", logPath, err)
@@ -77,7 +77,7 @@ func actionStartServer(c *cli.Context) error {
 		if err != nil {
 			log.Fatal(err)
 		}
-		if err := ioutil.WriteFile("/var/run/gosuv.pid", []byte(strconv.Itoa(cmd.Process.Pid)), 0644); err != nil {
+		if err := ioutil.WriteFile("/var/run/gopm.pid", []byte(strconv.Itoa(cmd.Process.Pid)), 0644); err != nil {
 			log.Fatalln(err)
 		}
 		select {
@@ -188,7 +188,7 @@ func actionUpdateSelf(c *cli.Context) error {
 }
 
 func actionEdit(c *cli.Context) error {
-	cmd := exec.Command("vim", filepath.Join(os.Getenv("HOME"), ".gosuv/programs.yml"))
+	cmd := exec.Command("vim", filepath.Join(os.Getenv("HOME"), ".gopm/programs.yml"))
 	cmd.Stdout = os.Stdout
 	cmd.Stdin = os.Stdin
 	cmd.Stderr = os.Stderr
@@ -196,7 +196,7 @@ func actionEdit(c *cli.Context) error {
 }
 
 func actionVersion(c *cli.Context) error {
-	fmt.Printf("gosuv version %s\n", version)
+	fmt.Printf("gopm version %s\n", version)
 	return nil
 }
 

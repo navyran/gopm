@@ -34,7 +34,7 @@ import (
 	"github.com/lunny/dingtalk_webhook"
 	"github.com/natefinch/lumberjack"
 	"github.com/qiniu/log"
-	"github.com/soopsio/gosuv/pushover"
+	"github.com/navyran/gopm/pushover"
 	"github.com/soopsio/kexec"
 )
 
@@ -180,7 +180,7 @@ func (p *Program) RunNotification(state FSMState) {
 				err := pushover.Notify(pushover.Params{
 					Token:   po.ApiKey,
 					User:    user,
-					Title:   "gosuv",
+					Title:   "gopm",
 					Message: msg,
 				})
 				if err != nil {
@@ -226,7 +226,7 @@ type Process struct {
 func (p *Process) buildCommand() *kexec.KCommand {
 	cmd := kexec.CommandString(p.Command)
 	// cmd := kexec.Command(p.Command[0], p.Command[1:]...)
-	logDir := filepath.Join(defaultGosuvDir, "log", sanitize.Name(pinyin.Convert(p.Name)))
+	logDir := filepath.Join(defaultGopmDir, "log", sanitize.Name(pinyin.Convert(p.Name)))
 	if !IsDir(logDir) {
 		os.MkdirAll(logDir, 0755)
 	}
@@ -341,7 +341,7 @@ func (p *Process) stopCommand() {
 		p.cmd.Terminate(syscall.SIGKILL) // cleanup
 	}
 	err := p.cmd.Wait() // This is OK, because Signal KILL will definitely work
-	prefixStr := "\n--- GOSUV LOG " + time.Now().Format("2006-01-02 15:04:05")
+	prefixStr := "\n--- GOPM LOG " + time.Now().Format("2006-01-02 15:04:05")
 	if err == nil {
 		io.WriteString(p.cmd.Stderr, fmt.Sprintf("%s exit success ---\n\n", prefixStr))
 	} else {

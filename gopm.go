@@ -46,7 +46,7 @@ func githubLatestVersion(repo, name string) (tag TagInfo, err error) {
 }
 
 func githubUpdate(skipConfirm bool) error {
-	repo, name := "soopsio", "gosuv"
+	repo, name := "navyran", "gopm"
 	tag, err := githubLatestVersion(repo, name)
 	if err != nil {
 		fmt.Println("Update failed:", err)
@@ -78,8 +78,8 @@ func githubUpdate(skipConfirm bool) error {
 	osArch := runtime.GOOS + "_" + runtime.GOARCH
 
 	downloadURL := StringFormat("https://github.com/{repo}/{name}/releases/download/{tag}/{name}_{version}_{os_arch}.tar.gz", map[string]interface{}{
-		"repo":    "codeskyblue",
-		"name":    "gosuv",
+		"repo":    repo,
+		"name":    name,
 		"tag":     tag.Version,
 		"version": cleanVersion,
 		"os_arch": osArch,
@@ -111,10 +111,10 @@ func checkServerStatus() error {
 }
 
 func main() {
-	var defaultConfigPath = filepath.Join(defaultGosuvDir, "conf/config.yml")
+	var defaultConfigPath = filepath.Join(defaultGopmDir, "conf/config.yml")
 
 	app := cli.NewApp()
-	app.Name = "gosuv"
+	app.Name = "gopm"
 	app.Version = version
 	app.Usage = "golang port of python-supervisor"
 	app.Before = func(c *cli.Context) error {
@@ -196,7 +196,7 @@ func main() {
 		},
 		{
 			Name:  "update-self",
-			Usage: "Update gosuv itself",
+			Usage: "Update gopm itself",
 			Flags: []cli.Flag{
 				cli.StringFlag{
 					Name:  "channel, c",
