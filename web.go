@@ -1,6 +1,10 @@
 package main
 
 import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,17 +18,17 @@ import (
 	"path/filepath"
 	"reflect"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 
-	"github.com/go-yaml/yaml"
 	"github.com/gorilla/mux"
 	"github.com/gorilla/websocket"
-	"github.com/qiniu/log"
-	_ "github.com/shurcooL/vfsgen"
 	"github.com/navyran/gopm/gops"
-	"github.com/soopsio/kexec"
+	"github.com/navyran/gopm/internal/log"
+	"github.com/navyran/gopm/internal/managedcmd"
+	"gopkg.in/yaml.v2"
 )
 
 var defaultGopmDir string
@@ -40,14 +44,25 @@ func init() {
 type Supervisor struct {
 	ConfigDir string
 
-	names   []string // order of programs
-	pgMap   map[string]Program
-	procMap map[string]*Process
-	mu      sync.Mutex
-	eventB  *WriteBroadcaster
+	names           []string // order of programs
+	pgMap           map[string]Program
+	procMap         map[string]*Process
+	mu              sync.RWMutex
+	opMu            sync.Mutex
+	controlMu       sync.Mutex
+	controlDeadline time.Time
+	draining        bool
+	hooks           sync.WaitGroup
+	hookCancel      context.CancelFunc
+	hookCtx         context.Context
+	hookDesired     map[string]bool
+	restart         RestartOperation
+	eventB          *WriteBroadcaster
 }
 
 func (s *Supervisor) programs() []Program {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	pgs := make([]Program, 0, len(s.names))
 	for _, name := range s.names {
 		pgs = append(pgs, s.pgMap[name])
@@ -56,6 +71,8 @@ func (s *Supervisor) programs() []Program {
 }
 
 func (s *Supervisor) procs() []*Process {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	ps := make([]*Process, 0, len(s.names))
 	for _, name := range s.names {
 		ps = append(ps, s.procMap[name])
@@ -72,7 +89,22 @@ func (s *Supervisor) newProcess(pg Program) *Process {
 	origFunc := p.StateChange
 	p.StateChange = func(oldState, newState FSMState) {
 		s.broadcastEvent(fmt.Sprintf("%s state: %s -> %s", p.Name, string(oldState), string(newState)))
-		origFunc(oldState, newState)
+		if origFunc != nil {
+			origFunc(oldState, newState)
+		}
+		if newState == Fatal {
+			go func() {
+				s.opMu.Lock()
+				defer s.opMu.Unlock()
+				if !s.isDraining() {
+					if current, ok := s.getProcess(p.Name); ok && current == p {
+						if err := s.snapshotIntent(); err != nil {
+							s.failCleanup(err)
+						}
+					}
+				}
+			}()
+		}
 	}
 	return p
 }
@@ -81,74 +113,106 @@ func (s *Supervisor) broadcastEvent(event string) {
 	s.eventB.Write([]byte(event))
 }
 
-func (s *Supervisor) addStatusChangeListener(c chan string) {
-	sChan := s.eventB.NewChanString(fmt.Sprintf("%d", time.Now().UnixNano()))
-	go func() {
-		for msg := range sChan {
-			c <- msg
-		}
-	}()
+func (s *Supervisor) programHookBusy(name string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, ok := s.hookDesired[name]
+	return ok
 }
 
-// Send Stop signal and wait program stops
-func (s *Supervisor) stopAndWait(name string) error {
+func (s *Supervisor) getProcess(name string) (*Process, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	p, ok := s.procMap[name]
+	return p, ok
+}
+
+// stopAndWait 直接等待生命周期完成，不依赖状态广播或状态字符串。
+func (s *Supervisor) stopAndWait(name string) error {
+	p, ok := s.getProcess(name)
 	if !ok {
 		return errors.New("No such program")
 	}
-	if !p.IsRunning() {
-		return nil
-	}
-	c := make(chan string, 0)
-	s.addStatusChangeListener(c)
-	// p.stopCommand()
-	// 停止任务
-	p.Operate(StopEvent)
-	for {
-		select {
-		case <-c:
-			if !p.IsRunning() {
-				return nil
-			}
-		case <-time.After(1 * time.Second): // In case some event not catched
-			if !p.IsRunning() {
-				return nil
-			}
-		}
-	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(p.StopTimeout+10)*time.Second)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	finish := s.boundedControl(deadline)
+	defer finish()
+	return p.Stop(ctx)
 }
 
 func (s *Supervisor) addOrUpdateProgram(pg Program) error {
-	// defer s.broadcastEvent(pg.Name + " add or update")
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if s.isDraining() {
+		return errors.New("server is draining")
+	}
 	if err := pg.Check(); err != nil {
 		return err
 	}
-	origPg, ok := s.pgMap[pg.Name]
-	if ok {
-		if reflect.DeepEqual(origPg, pg) {
-			return nil
-		}
-		s.broadcastEvent(pg.Name + " update")
-		log.Println("Update:", pg.Name)
-		origProc := s.procMap[pg.Name]
-		isRunning := origProc.IsRunning()
-		go func() {
-			s.stopAndWait(origProc.Name)
-
-			newProc := s.newProcess(pg)
-			s.procMap[pg.Name] = newProc
-			s.pgMap[pg.Name] = pg // update origin
-			if isRunning {
-				newProc.Operate(StartEvent)
-			}
-			s.saveDB()
-		}()
-	} else {
-		s.names = append(s.names, pg.Name)
-		s.pgMap[pg.Name] = pg
-		s.procMap[pg.Name] = s.newProcess(pg)
-		s.broadcastEvent(pg.Name + " added")
+	if err := s.replaceProgram(pg, true); err != nil {
+		return err
 	}
+	if err := s.snapshotIntent(); err != nil {
+		s.failCleanup(err)
+		return err
+	}
+	return nil
+}
+
+// replaceProgram 在 opMu 下调用；落盘成功才对外发布新配置。
+func (s *Supervisor) replaceProgram(pg Program, persist bool) error {
+	if s.programHookBusy(pg.Name) {
+		return errors.New("webhook already running")
+	}
+	s.mu.RLock()
+	orig, exists := s.pgMap[pg.Name]
+	old := s.procMap[pg.Name]
+	s.mu.RUnlock()
+	if exists && reflect.DeepEqual(orig, pg) {
+		return nil
+	}
+	desired := false
+	if old != nil {
+		desired = old.Desired()
+		if err := s.stopAndWait(pg.Name); err != nil {
+			return err
+		}
+	}
+	pgs := s.programs()
+	found := false
+	for i := range pgs {
+		if pgs[i].Name == pg.Name {
+			pgs[i] = pg
+			found = true
+		}
+	}
+	if !found {
+		pgs = append(pgs, pg)
+	}
+	if persist {
+		if err := s.savePrograms(pgs); err != nil {
+			if desired {
+				old.Operate(StartEvent)
+			}
+			return err
+		}
+	}
+	p := s.newProcess(pg)
+	s.mu.Lock()
+	if !exists {
+		s.names = append(s.names, pg.Name)
+	}
+	s.pgMap[pg.Name] = pg
+	s.procMap[pg.Name] = p
+	s.mu.Unlock()
+	if old != nil {
+		old.Close()
+	}
+	if desired {
+		p.Operate(StartEvent)
+	}
+	s.broadcastEvent(pg.Name + " updated")
 	return nil
 }
 
@@ -157,8 +221,8 @@ func (s *Supervisor) addOrUpdateProgram(pg Program) error {
 // - Duplicated program
 func (s *Supervisor) readConfigFromDB() (pgs []Program, err error) {
 	data, err := ioutil.ReadFile(s.programPath())
-	if err != nil {
-		data = []byte("")
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
 	}
 	pgs = make([]Program, 0)
 	if err = yaml.Unmarshal(data, &pgs); err != nil {
@@ -175,61 +239,123 @@ func (s *Supervisor) readConfigFromDB() (pgs []Program, err error) {
 }
 
 func (s *Supervisor) loadDB() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	pgs, err := s.readConfigFromDB()
-	if err != nil {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	return s.loadDBLocked()
+}
+
+// reloadDB commits the new recovery identity while still holding the control lock.
+// Initial loading uses loadDB so it cannot overwrite a pending recovery snapshot.
+func (s *Supervisor) reloadDB() error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if err := s.loadDBLocked(); err != nil {
 		return err
 	}
-	// add or update program
-	visited := map[string]bool{}
-	names := make([]string, 0, len(pgs))
-	for _, pg := range pgs {
-		names = append(names, pg.Name)
-		visited[pg.Name] = true
-		s.addOrUpdateProgram(pg)
-	}
-	s.names = names
-	// delete not exists program
-	for _, pg := range s.pgMap {
-		if visited[pg.Name] {
-			continue
-		}
-		s.removeProgram(pg.Name)
-		// name := pg.Name
-		// log.Printf("stop before delete program: %s", name)
-		// s.stopAndWait(name)
-		// delete(s.procMap, name)
-		// delete(s.pgMap, name)
-		// s.broadcastEvent(name + " deleted")
+	if err := s.snapshotIntent(); err != nil {
+		s.failCleanup(err)
+		return err
 	}
 	return nil
 }
 
-func (s *Supervisor) saveDB() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	data, err := yaml.Marshal(s.programs())
+func (s *Supervisor) loadDBLocked() error {
+	if s.isDraining() {
+		return errors.New("server is draining")
+	}
+	pgs, err := s.readConfigFromDB()
 	if err != nil {
 		return err
 	}
-	return ioutil.WriteFile(s.programPath(), data, 0644)
-}
-
-func (s *Supervisor) removeProgram(name string) {
-	names := make([]string, 0, len(s.names))
-	for _, pName := range s.names {
-		if pName == name {
-			continue
+	for _, pg := range pgs {
+		if err := pg.Check(); err != nil {
+			return err
 		}
-		names = append(names, pName)
+	}
+	visited := map[string]bool{}
+	names := make([]string, 0, len(pgs))
+	for _, pg := range pgs {
+		visited[pg.Name] = true
+		names = append(names, pg.Name)
+		if err := s.replaceProgram(pg, false); err != nil {
+			return err
+		}
+	}
+	for _, p := range s.procs() {
+		if !visited[p.Name] {
+			if err := s.deleteProgram(p.Name, false); err != nil {
+				return err
+			}
+		}
+	}
+	s.mu.Lock()
+	s.names = names
+	s.mu.Unlock()
+	return nil
+}
+func (s *Supervisor) savePrograms(pgs []Program) error {
+	data, err := yaml.Marshal(pgs)
+	if err != nil {
+		return err
+	}
+	return atomicSave(s.programPath(), data)
+}
+func (s *Supervisor) saveDB() error { return s.savePrograms(s.programs()) }
+func (s *Supervisor) removeProgram(name string) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if s.isDraining() {
+		return errors.New("server is draining")
+	}
+	if err := s.deleteProgram(name, true); err != nil {
+		return err
+	}
+	if err := s.snapshotIntent(); err != nil {
+		s.failCleanup(err)
+		return err
+	}
+	return nil
+}
+func (s *Supervisor) deleteProgram(name string, persist bool) error {
+	if s.programHookBusy(name) {
+		return errors.New("webhook already running")
+	}
+	p, ok := s.getProcess(name)
+	if !ok {
+		return errors.New("program not exists")
+	}
+	desired := p.Desired()
+	if err := s.stopAndWait(name); err != nil {
+		return err
+	}
+	pgs := make([]Program, 0)
+	for _, pg := range s.programs() {
+		if pg.Name != name {
+			pgs = append(pgs, pg)
+		}
+	}
+	if persist {
+		if err := s.savePrograms(pgs); err != nil {
+			if desired {
+				p.Operate(StartEvent)
+			}
+			return err
+		}
+	}
+	s.mu.Lock()
+	names := make([]string, 0, len(s.names))
+	for _, n := range s.names {
+		if n != name {
+			names = append(names, n)
+		}
 	}
 	s.names = names
-	log.Printf("stop before delete program: %s", name)
-	s.stopAndWait(name)
 	delete(s.procMap, name)
 	delete(s.pgMap, name)
+	s.mu.Unlock()
+	p.Close()
 	s.broadcastEvent(name + " deleted")
+	return nil
 }
 
 type WebConfig struct {
@@ -290,19 +416,25 @@ func (s *Supervisor) hStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Supervisor) hShutdown(w http.ResponseWriter, r *http.Request) {
-	s.Close()
-	s.renderJSON(w, JSONResponse{
-		Status: 0,
-		Value:  "gopm server has been shutdown",
-	})
+	if err := s.Close(); err != nil {
+		s.renderJSON(w, JSONResponse{Status: 1, Value: err.Error()})
+		return
+	}
+	s.renderJSON(w, JSONResponse{Status: 0, Value: "gopm server has been shutdown"})
 	go func() {
-		time.Sleep(500 * time.Millisecond)
+		time.Sleep(200 * time.Millisecond)
+		if guardianEnabled() {
+			if err := workerRequestShutdown(); err != nil {
+				log.Error(err)
+				return
+			}
+		}
 		os.Exit(0)
 	}()
 }
 
 func (s *Supervisor) hReload(w http.ResponseWriter, r *http.Request) {
-	err := s.loadDB()
+	err := s.reloadDB()
 	log.Println("reload config file")
 	if err == nil {
 		s.renderJSON(w, JSONResponse{
@@ -329,7 +461,7 @@ func (s *Supervisor) hGetProgramList(w http.ResponseWriter, r *http.Request) {
 
 func (s *Supervisor) hGetProgram(w http.ResponseWriter, r *http.Request) {
 	name := mux.Vars(r)["name"]
-	proc, ok := s.procMap[name]
+	proc, ok := s.getProcess(name)
 	if !ok {
 		s.renderJSON(w, JSONResponse{
 			Status: 1,
@@ -369,7 +501,7 @@ func (s *Supervisor) hAddProgram(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	var data []byte
-	if _, ok := s.pgMap[pg.Name]; ok {
+	if _, ok := s.getProcess(pg.Name); ok {
 		data, _ = json.Marshal(map[string]interface{}{
 			"status": 1,
 			"error":  fmt.Sprintf("Program %s already exists", strconv.Quote(pg.Name)),
@@ -381,7 +513,6 @@ func (s *Supervisor) hAddProgram(w http.ResponseWriter, r *http.Request) {
 				"error":  err.Error(),
 			})
 		} else {
-			s.saveDB()
 			data, _ = json.Marshal(map[string]interface{}{
 				"status": 0,
 			})
@@ -421,24 +552,33 @@ func (s *Supervisor) hDelProgram(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	var data []byte
-	if _, ok := s.pgMap[name]; !ok {
+	if _, ok := s.getProcess(name); !ok {
 		data, _ = json.Marshal(map[string]interface{}{
 			"status": 1,
 			"error":  fmt.Sprintf("Program %s not exists", strconv.Quote(name)),
 		})
 	} else {
-		s.removeProgram(name)
-		s.saveDB()
-		data, _ = json.Marshal(map[string]interface{}{
-			"status": 0,
-		})
+		if err := s.removeProgram(name); err != nil {
+			data, _ = json.Marshal(map[string]interface{}{"status": 1, "error": err.Error()})
+		} else {
+			data, _ = json.Marshal(map[string]interface{}{"status": 0})
+		}
 	}
 	w.Write(data)
 }
 
 func (s *Supervisor) hStartProgram(w http.ResponseWriter, r *http.Request) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if s.rejectDraining(w) {
+		return
+	}
 	name := mux.Vars(r)["name"]
-	proc, ok := s.procMap[name]
+	if s.programHookBusy(name) {
+		http.Error(w, "webhook already running", 409)
+		return
+	}
+	proc, ok := s.getProcess(name)
 	var data []byte
 	if !ok {
 		data, _ = json.Marshal(map[string]interface{}{
@@ -446,6 +586,10 @@ func (s *Supervisor) hStartProgram(w http.ResponseWriter, r *http.Request) {
 			"error":  fmt.Sprintf("Process %s not exists", strconv.Quote(name)),
 		})
 	} else {
+		if err := s.saveIntentOverrides(map[string]bool{name: true}); err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
 		proc.Operate(StartEvent)
 		data, _ = json.Marshal(map[string]interface{}{
 			"status": 0,
@@ -456,8 +600,13 @@ func (s *Supervisor) hStartProgram(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Supervisor) hStopProgram(w http.ResponseWriter, r *http.Request) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if s.rejectDraining(w) {
+		return
+	}
 	name := mux.Vars(r)["name"]
-	proc, ok := s.procMap[name]
+	_, ok := s.getProcess(name)
 	var data []byte
 	if !ok {
 		data, _ = json.Marshal(map[string]interface{}{
@@ -465,7 +614,19 @@ func (s *Supervisor) hStopProgram(w http.ResponseWriter, r *http.Request) {
 			"error":  fmt.Sprintf("Process %s not exists", strconv.Quote(name)),
 		})
 	} else {
-		proc.Operate(StopEvent)
+		s.mu.Lock()
+		if _, ok := s.hookDesired[name]; ok {
+			s.hookDesired[name] = false
+		}
+		s.mu.Unlock()
+		if err := s.saveIntentOverrides(map[string]bool{name: false}); err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		if err := s.stopAndWait(name); err != nil {
+			s.renderJSON(w, JSONResponse{Status: 1, Value: err.Error()})
+			return
+		}
 		data, _ = json.Marshal(map[string]interface{}{
 			"status": 0,
 			"name":   name,
@@ -477,38 +638,101 @@ func (s *Supervisor) hStopProgram(w http.ResponseWriter, r *http.Request) {
 func (s *Supervisor) hWebhook(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	name, category := vars["name"], vars["category"]
-	proc, ok := s.procMap[name]
+	proc, ok := s.getProcess(name)
 	if !ok {
 		http.Error(w, fmt.Sprintf("proc %s not exist", strconv.Quote(name)), http.StatusForbidden)
 		return
 	}
 	hook := proc.Program.WebHook
-	if category == "github" {
-		gh := hook.Github
-		_ = gh.Secret
-		isRunning := proc.IsRunning()
-		s.stopAndWait(name)
-		go func() {
-			cmd := kexec.CommandString(hook.Command)
-			cmd.Dir = proc.Program.Dir
-			cmd.Stdout = proc.Output
-			cmd.Stderr = proc.Output
-			err := GoTimeout(cmd.Run, time.Duration(hook.Timeout)*time.Second)
-			if err == ErrGoTimeout {
-				cmd.Terminate(syscall.SIGTERM)
+	if category != "github" {
+		http.Error(w, "unknown webhook category", http.StatusBadRequest)
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2<<20))
+	if err != nil {
+		http.Error(w, "invalid webhook body", 400)
+		return
+	}
+	signature, err := hex.DecodeString(strings.TrimPrefix(r.Header.Get("X-Hub-Signature-256"), "sha256="))
+	mac := hmac.New(sha256.New, []byte(hook.Github.Secret))
+	mac.Write(body)
+	if hook.Github.Secret == "" || err != nil || !hmac.Equal(signature, mac.Sum(nil)) {
+		http.Error(w, "invalid webhook signature", http.StatusForbidden)
+		return
+	}
+	s.opMu.Lock()
+	if s.rejectDraining(w) {
+		s.opMu.Unlock()
+		return
+	}
+	s.mu.RLock()
+	_, busy := s.hookDesired[name]
+	s.mu.RUnlock()
+	if busy {
+		s.opMu.Unlock()
+		http.Error(w, "webhook already running", 409)
+		return
+	}
+	desired := proc.Desired()
+	if err := s.stopAndWait(name); err != nil {
+		s.opMu.Unlock()
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	hookCtx := s.hookCtx
+	if hookCtx == nil {
+		hookCtx = context.Background()
+	}
+	timeout := time.Duration(hook.Timeout) * time.Second
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(hookCtx, timeout)
+	s.mu.Lock()
+	if s.hookDesired == nil {
+		s.hookDesired = make(map[string]bool)
+	}
+	s.hookDesired[name] = desired
+	s.mu.Unlock()
+	s.hooks.Add(1)
+	s.opMu.Unlock()
+	go func() {
+		defer s.hooks.Done()
+		defer cancel()
+		cmd := managedcmd.CommandString(hook.Command)
+		cmd.Dir = proc.Program.Dir
+		cmd.Stdout = proc.Output
+		cmd.Stderr = proc.Output
+		err := cmd.Start()
+		if err == nil {
+			done := GoFunc(cmd.Wait)
+			select {
+			case err = <-done:
+			case <-ctx.Done():
+				err = ctx.Err()
 			}
-			if err != nil {
-				log.Warnf("webhook command error: %v", err)
-				// Trigger pushover notification
+			cleanupErr := cmd.Stop(3 * time.Second)
+			if cleanupErr != nil {
+				s.failCleanup(cleanupErr)
+				return
 			}
-			if isRunning {
+		}
+		if err != nil {
+			log.Warnf("webhook command failed: %v", err)
+		}
+		s.opMu.Lock()
+		defer s.opMu.Unlock()
+		s.mu.Lock()
+		desired = s.hookDesired[name]
+		delete(s.hookDesired, name)
+		s.mu.Unlock()
+		if desired && !s.isDraining() {
+			if current, ok := s.getProcess(name); ok && current == proc {
 				proc.Operate(StartEvent)
 			}
-		}()
-		io.WriteString(w, "success triggered")
-	} else {
-		log.Warnf("unknown webhook category: %v", category)
-	}
+		}
+	}()
+	io.WriteString(w, "success triggered")
 }
 
 var upgrader = websocket.Upgrader{}
@@ -521,35 +745,39 @@ func (s *Supervisor) wsEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	defer c.Close()
 
-	ch := make(chan string, 0)
-	s.addStatusChangeListener(ch)
+	name := fmt.Sprintf("events-%d", time.Now().UnixNano())
+	ch := s.eventB.NewChanString(name)
+	defer s.eventB.CloseWriter(name)
+	done := make(chan struct{})
 	go func() {
-		_, _ = <-ch // ignore the history messages
-		for message := range ch {
-			// Question: type 1 ?
-			c.WriteMessage(1, []byte(message))
+		defer close(done)
+		for {
+			if _, _, err := c.ReadMessage(); err != nil {
+				return
+			}
 		}
-		// s.eventB.RemoveListener(ch)
 	}()
 	for {
-		mt, message, err := c.ReadMessage()
-		if err != nil {
-			log.Println("read:", mt, err)
-			break
-		}
-		log.Printf("recv: %v %s", mt, message)
-		err = c.WriteMessage(mt, message)
-		if err != nil {
-			log.Println("write:", err)
-			break
+		select {
+		case <-done:
+			return
+		case <-r.Context().Done():
+			return
+		case message, ok := <-ch:
+			if !ok {
+				return
+			}
+			c.SetWriteDeadline(time.Now().Add(3 * time.Second))
+			if err := c.WriteMessage(websocket.TextMessage, []byte(message)); err != nil {
+				return
+			}
 		}
 	}
 }
 
 func (s *Supervisor) wsLog(w http.ResponseWriter, r *http.Request) {
 	name := mux.Vars(r)["name"]
-	log.Println(name)
-	proc, ok := s.procMap[name]
+	proc, ok := s.getProcess(name)
 	if !ok {
 		log.Println("No such process")
 		// TODO: raise error here?
@@ -563,11 +791,32 @@ func (s *Supervisor) wsLog(w http.ResponseWriter, r *http.Request) {
 	}
 	defer c.Close()
 
-	for data := range proc.Output.NewChanString(r.RemoteAddr) {
-		err := c.WriteMessage(1, []byte(data))
-		if err != nil {
-			proc.Output.CloseWriter(r.RemoteAddr)
-			break
+	key := fmt.Sprintf("log-%d", time.Now().UnixNano())
+	ch := proc.Output.NewChanString(key)
+	defer proc.Output.CloseWriter(key)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			if _, _, err := c.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}()
+	for {
+		select {
+		case <-done:
+			return
+		case <-r.Context().Done():
+			return
+		case data, ok := <-ch:
+			if !ok {
+				return
+			}
+			c.SetWriteDeadline(time.Now().Add(3 * time.Second))
+			if err := c.WriteMessage(websocket.TextMessage, []byte(data)); err != nil {
+				return
+			}
 		}
 	}
 }
@@ -582,19 +831,18 @@ func (s *Supervisor) wsPerf(w http.ResponseWriter, r *http.Request) {
 	defer c.Close()
 
 	name := mux.Vars(r)["name"]
-	proc, ok := s.procMap[name]
+	proc, ok := s.getProcess(name)
 	if !ok {
 		log.Println("No such process")
 		// TODO: raise error here?
 		return
 	}
 	for {
-		// c.SetWriteDeadline(time.Now().Add(3 * time.Second))
-		if proc.cmd == nil || proc.cmd.Process == nil {
-			log.Println("process not running")
+		c.SetWriteDeadline(time.Now().Add(3 * time.Second))
+		pid := proc.PID()
+		if pid <= 0 {
 			return
 		}
-		pid := proc.cmd.Process.Pid
 		ps, err := gops.NewProcess(pid)
 		if err != nil {
 			break
@@ -614,12 +862,7 @@ func (s *Supervisor) wsPerf(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Supervisor) Close() {
-	for _, proc := range s.procMap {
-		s.stopAndWait(proc.Name)
-	}
-	log.Println("server closed")
-}
+func (s *Supervisor) Close() error { return s.drain(context.Background()) }
 
 func (s *Supervisor) catchExitSignal() {
 	sigC := make(chan os.Signal, 1)
@@ -631,25 +874,50 @@ func (s *Supervisor) catchExitSignal() {
 				continue
 			}
 			log.Printf("Got signal: %v, stopping all running process\n", sig)
-			s.Close()
+			if err := s.Close(); err != nil {
+				log.Error(err)
+				return
+			}
+			if guardianEnabled() {
+				if err := workerRequestShutdown(); err != nil {
+					log.Error(err)
+					return
+				}
+			}
 			break
 		}
 		os.Exit(0)
 	}()
 }
 
-func (s *Supervisor) AutoStartPrograms() {
-	for _, proc := range s.procMap {
-		if proc.Program.StartAuto {
-			log.Printf("auto start %s", strconv.Quote(proc.Name))
+func (s *Supervisor) AutoStartPrograms() error {
+	if restored, err := s.restoreIntent(); err != nil {
+		return err
+	} else if restored {
+		return nil
+	}
+	intent := make(map[string]bool)
+	for _, proc := range s.procs() {
+		intent[proc.Name] = proc.StartAuto
+	}
+	if err := s.saveIntentOverrides(intent); err != nil {
+		return err
+	}
+	for _, proc := range s.procs() {
+		if proc.StartAuto {
 			proc.Operate(StartEvent)
 		}
 	}
+	return nil
 }
 
 func newSupervisorHandler() (suv *Supervisor, hdlr http.Handler, err error) {
+	configDir := filepath.Join(defaultGopmDir, "conf")
+	if activeConfigPath != "" {
+		configDir = filepath.Dir(activeConfigPath)
+	}
 	suv = &Supervisor{
-		ConfigDir: filepath.Join(defaultGopmDir, "conf"),
+		ConfigDir: configDir,
 		pgMap:     make(map[string]Program, 0),
 		procMap:   make(map[string]*Process, 0),
 		eventB:    NewWriteBroadcaster(4 * 1024),
@@ -657,13 +925,16 @@ func newSupervisorHandler() (suv *Supervisor, hdlr http.Handler, err error) {
 	if err = suv.loadDB(); err != nil {
 		return
 	}
-	suv.catchExitSignal()
+	suv.hookCtx, suv.hookCancel = context.WithCancel(context.Background())
 
 	r := mux.NewRouter()
 	r.HandleFunc("/", suv.hIndex)
 	r.HandleFunc("/settings/{name}", suv.hSetting)
 
 	r.HandleFunc("/api/status", suv.hStatus)
+	r.HandleFunc("/api/diagnostics", suv.hDiagnostics).Methods("GET")
+	r.HandleFunc("/api/restart", suv.hRestart).Methods("POST")
+	r.HandleFunc("/api/restart", suv.hRestartStatus).Methods("GET")
 	r.HandleFunc("/api/shutdown", suv.hShutdown).Methods("POST")
 	r.HandleFunc("/api/reload", suv.hReload).Methods("POST")
 

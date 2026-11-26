@@ -1,0 +1,449 @@
+// Package guardian supervises a worker through authenticated loopback IPC.
+package guardian
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+type Ownership struct {
+	PID, GroupID int
+	JobHandle    uintptr
+	Identity     string
+	gate         *os.File
+}
+type Policy struct {
+	Interval, Timeout, StartupGrace, CleanupTimeout, Backoff, Window time.Duration
+	Failures, MaxRestarts                                            int
+}
+
+func DefaultPolicy() Policy {
+	return Policy{time.Second * 2, time.Second * 3, time.Second * 30, time.Second * 15, time.Second, time.Minute * 5, 3, 5}
+}
+
+type State struct {
+	Generation  uint64      `json:"generation"`
+	OperationID string      `json:"operationId,omitempty"`
+	Dirty       bool        `json:"dirty"`
+	Owners      []Ownership `json:"owners,omitempty"`
+	Restarts    []time.Time `json:"restarts,omitempty"`
+}
+type request struct {
+	Generation  uint64
+	Owner       Ownership
+	Probe       string
+	OperationID string
+}
+type server struct {
+	mu     sync.Mutex
+	frozen bool
+	owners map[int]Ownership
+	probe  string
+	worker int
+	state  State
+	path   string
+	events chan string
+}
+
+func (s *server) save() error {
+	s.state.Owners = nil
+	for _, o := range s.owners {
+		s.state.Owners = append(s.state.Owners, o)
+	}
+	b, e := json.Marshal(s.state)
+	if e != nil {
+		return e
+	}
+	f, e := os.OpenFile(s.path+".tmp", os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+	if e != nil {
+		return e
+	}
+	if _, e = f.Write(b); e == nil {
+		e = f.Sync()
+	}
+	ce := f.Close()
+	if e == nil {
+		e = ce
+	}
+	if e != nil {
+		return e
+	}
+	return os.Rename(s.path+".tmp", s.path)
+}
+func authorized(token string, h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
+			http.Error(w, "unauthorized", 401)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+func (s *server) handle(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		http.Error(w, "POST required", 405)
+		return
+	}
+	var q request
+	if e := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&q); e != nil {
+		http.Error(w, "invalid request", 400)
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if q.Generation != s.state.Generation {
+		http.Error(w, "stale generation", 409)
+		return
+	}
+	switch r.URL.Path {
+	case "/start":
+		if s.frozen {
+			http.Error(w, "generation frozen", 409)
+			return
+		}
+	case "/register":
+		if s.frozen {
+			http.Error(w, "generation frozen", 409)
+			return
+		}
+		if q.Owner.PID <= 0 {
+			http.Error(w, "invalid owner", 400)
+			return
+		}
+		if _, ok := s.owners[q.Owner.PID]; ok {
+			http.Error(w, "owner already registered", 409)
+			return
+		}
+		own, e := adopt(q.Owner, s.worker)
+		if e != nil {
+			http.Error(w, e.Error(), 500)
+			return
+		}
+		s.owners[own.PID] = own
+		if e = s.save(); e != nil {
+			s.frozen = true
+			http.Error(w, e.Error(), 500)
+			return
+		}
+	case "/release":
+		if own, ok := s.owners[q.Owner.PID]; ok {
+			empty, e := emptyOwner(own)
+			if e != nil || !empty {
+				http.Error(w, "container still occupied", 409)
+				return
+			}
+			closeOwner(own)
+			delete(s.owners, q.Owner.PID)
+		}
+	case "/ready":
+		u, e := net.ResolveTCPAddr("tcp", q.Probe)
+		if e != nil || u.IP == nil || !u.IP.IsLoopback() || u.Port == 0 {
+			http.Error(w, "loopback probe required", 400)
+			return
+		}
+		s.probe = "http://" + q.Probe
+	case "/restart", "/shutdown":
+		if s.frozen {
+			http.Error(w, "generation frozen", 409)
+			return
+		}
+		s.frozen = true
+		if q.OperationID != "" {
+			s.state.OperationID = q.OperationID
+		}
+		if e := s.save(); e != nil {
+			http.Error(w, e.Error(), 500)
+			return
+		}
+		select {
+		case s.events <- r.URL.Path:
+		default:
+		}
+	default:
+		http.NotFound(w, r)
+	}
+}
+func token() (string, error) {
+	b := make([]byte, 32)
+	_, e := rand.Read(b)
+	return hex.EncodeToString(b), e
+}
+func workerEnv(addr, t string, g uint64, op string, recovery bool) []string {
+	env := []string{}
+	for _, v := range os.Environ() {
+		if strings.HasPrefix(v, "GOPM_WORKER=") || strings.HasPrefix(v, "GOPM_GUARDIAN_") || strings.HasPrefix(v, "GOPM_GENERATION=") || strings.HasPrefix(v, "GOPM_OPERATION_ID=") || strings.HasPrefix(v, "GOPM_RECOVERY=") {
+			continue
+		}
+		env = append(env, v)
+	}
+	recoveryFlag := "0"
+	if recovery {
+		recoveryFlag = "1"
+	}
+	env = append(env, "GOPM_RECOVERY="+recoveryFlag)
+	return append(env, "GOPM_WORKER=1", "GOPM_GUARDIAN_ADDR="+addr, "GOPM_GUARDIAN_TOKEN="+t, "GOPM_GENERATION="+strconv.FormatUint(g, 10), "GOPM_OPERATION_ID="+op)
+}
+
+// Run holds the instance lock for every generation. A dirty ledger is deliberately
+// fail-closed: Unix cannot safely infer process identity after guardian death.
+func Run(ctx context.Context, config string, p Policy) error {
+	if p.Interval <= 0 || p.Timeout <= 0 || p.CleanupTimeout <= 0 || p.Failures <= 0 || p.MaxRestarts < 0 || p.Window <= 0 || p.Backoff <= 0 || p.StartupGrace < 0 {
+		return errors.New("guardian: invalid policy")
+	}
+	config, e := filepath.Abs(config)
+	if e != nil {
+		return e
+	}
+	path := config + ".guardian.json"
+	unlock, e := instanceLock(path + ".lock")
+	if e != nil {
+		return e
+	}
+	defer unlock()
+	s := &server{owners: make(map[int]Ownership), path: path, events: make(chan string, 1)}
+	if b, e := os.ReadFile(path); e == nil {
+		if e = json.Unmarshal(b, &s.state); e != nil {
+			return e
+		}
+		if s.state.Dirty {
+			return errors.New("guardian: unclean previous exit; verify recorded process ownership before removing dirty ledger")
+		}
+	} else if !os.IsNotExist(e) {
+		return e
+	}
+	t, e := token()
+	if e != nil {
+		return e
+	}
+	l, e := net.Listen("tcp4", "127.0.0.1:0")
+	if e != nil {
+		return e
+	}
+	hs := &http.Server{Handler: authorized(t, http.HandlerFunc(s.handle)), ReadHeaderTimeout: p.Timeout, ReadTimeout: p.Timeout, WriteTimeout: p.Timeout}
+	defer hs.Close()
+	go hs.Serve(l)
+	ctx, cancel := signal.NotifyContext(ctx, shutdownSignals()...)
+	defer cancel()
+	exe, e := os.Executable()
+	if e != nil {
+		return e
+	}
+	var restarts []time.Time
+	for _, at := range s.state.Restarts {
+		if time.Since(at) < p.Window {
+			restarts = append(restarts, at)
+		}
+	}
+	if len(restarts) > 0 && len(restarts) >= p.MaxRestarts {
+		return errors.New("guardian: persistent restart budget exhausted")
+	}
+	recovery := false
+	for {
+		s.mu.Lock()
+		s.state.Generation++
+		s.state.Dirty = true
+		s.frozen = true
+		s.probe = ""
+		e = s.save()
+		g, op := s.state.Generation, s.state.OperationID
+		s.mu.Unlock()
+		if e != nil {
+			return e
+		}
+		cmd := exec.Command(exe, "--conf", config, "start-server", "-f")
+		cmd.Env = workerEnv(l.Addr().String(), t, g, op, recovery)
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		// Worker itself is contained before its first instruction on Windows.
+		own, e := startWorker(cmd)
+		if e != nil {
+			return e
+		}
+		s.mu.Lock()
+		s.worker = cmd.Process.Pid
+		s.owners[own.PID] = own
+		e = s.save()
+		s.frozen = e != nil
+		s.mu.Unlock()
+		if e == nil {
+			e = resumeWorker(cmd, own)
+		}
+		if e != nil {
+			s.mu.Lock()
+			s.frozen = true
+			s.mu.Unlock()
+			killOwner(own)
+			cmd.Wait()
+			s.cleanup(p.CleanupTimeout)
+			return e
+		}
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		started := time.Now()
+		failures := 0
+		reason := ""
+		exited := false
+		ticker := time.NewTicker(p.Interval)
+	monitor:
+		for {
+			select {
+			case <-ctx.Done():
+				reason = "/shutdown"
+				break monitor
+			case reason = <-s.events:
+				break monitor
+			case <-done:
+				exited = true
+				reason = "/crash"
+				break monitor
+			case <-ticker.C:
+				if time.Since(started) < p.StartupGrace {
+					continue
+				}
+				s.mu.Lock()
+				probe := s.probe
+				s.mu.Unlock()
+				if probe == "" || ping(ctx, probe, t, p.Timeout) != nil {
+					failures++
+				} else {
+					failures = 0
+				}
+				if failures >= p.Failures {
+					reason = "/unhealthy"
+					break monitor
+				}
+			}
+		}
+		ticker.Stop()
+		s.mu.Lock()
+		s.frozen = true
+		s.mu.Unlock()
+		// Stop worker first to make all future launches impossible. Then clean every
+		// previously registered container, including owners whose worker is deadlocked.
+		if !exited {
+			if e = killOwner(own); e != nil {
+				return e
+			}
+			select {
+			case <-done:
+			case <-time.After(p.CleanupTimeout):
+				return errors.New("guardian: worker did not exit")
+			}
+		}
+		if e = s.cleanup(p.CleanupTimeout); e != nil {
+			return e
+		}
+		s.mu.Lock()
+		s.state.Dirty = false
+		e = s.save()
+		s.mu.Unlock()
+		if e != nil {
+			return e
+		}
+		if reason == "/shutdown" {
+			return nil
+		}
+		now := time.Now()
+		kept := restarts[:0]
+		for _, at := range restarts {
+			if now.Sub(at) < p.Window {
+				kept = append(kept, at)
+			}
+		}
+		restarts = kept
+		if len(restarts) >= p.MaxRestarts {
+			return errors.New("guardian: restart budget exhausted")
+		}
+		restarts = append(restarts, now)
+		s.mu.Lock()
+		s.state.Restarts = restarts
+		e = s.save()
+		s.mu.Unlock()
+		if e != nil {
+			return e
+		}
+		recovery = true
+		delay := p.Backoff
+		for i := 1; i < len(restarts) && delay < 30*time.Second; i++ {
+			delay *= 2
+		}
+		if delay > 30*time.Second {
+			delay = 30 * time.Second
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(delay):
+		}
+	}
+}
+func (s *server) cleanup(timeout time.Duration) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, o := range s.owners {
+		// Worker was already terminated and reaped above. Do not re-identify its
+		// possibly absent Unix leader; the empty check below still gates replacement.
+		if o.PID == s.worker {
+			continue
+		}
+		if e := killOwner(o); e != nil {
+			return e
+		}
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		all := true
+		for pid, o := range s.owners {
+			empty, e := emptyOwner(o)
+			if e != nil {
+				return e
+			}
+			if empty {
+				closeOwner(o)
+				delete(s.owners, pid)
+			} else {
+				all = false
+			}
+		}
+		if all {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("guardian: %d owned containers remain; replacement blocked", len(s.owners))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+func ping(ctx context.Context, addr, t string, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	r, e := http.NewRequestWithContext(ctx, "POST", addr+"/probe", nil)
+	if e != nil {
+		return e
+	}
+	r.Header.Set("Authorization", "Bearer "+t)
+	resp, e := (&http.Client{Timeout: timeout}).Do(r)
+	if e != nil {
+		return e
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return errors.New("control probe failed")
+	}
+	return nil
+}

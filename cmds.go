@@ -16,12 +16,19 @@ import (
 
 	// "github.com/franela/goreq"
 	"github.com/goji/httpauth"
-	"github.com/imroc/req"
 	"github.com/urfave/cli"
 )
 
 func postForm(pathname string, data url.Values) (r JSONResponse, err error) {
-	resp, err := http.PostForm(cfg.Client.ServerURL+pathname, data)
+	request, err := http.NewRequest(http.MethodPost, cfg.Client.ServerURL+pathname, strings.NewReader(data.Encode()))
+	if err != nil {
+		return r, err
+	}
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if cfg.Server.HttpAuth.Enabled {
+		request.SetBasicAuth(cfg.Server.HttpAuth.User, cfg.Server.HttpAuth.Password)
+	}
+	resp, err := (&http.Client{Timeout: 40 * time.Second}).Do(request)
 	if err != nil {
 		return r, err
 	}
@@ -29,6 +36,16 @@ func postForm(pathname string, data url.Values) (r JSONResponse, err error) {
 	body, err := ioutil.ReadAll(resp.Body)
 	if err != nil {
 		return r, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return r, fmt.Errorf("POST %s: HTTP %d: %s", pathname, resp.StatusCode, body)
+	}
+	if pathname == "/api/restart" {
+		var operation RestartOperation
+		if err = json.Unmarshal(body, &operation); err != nil {
+			return r, err
+		}
+		return JSONResponse{Status: 0, Value: operation}, nil
 	}
 	err = json.Unmarshal(body, &r)
 	if err != nil {
@@ -38,6 +55,9 @@ func postForm(pathname string, data url.Values) (r JSONResponse, err error) {
 }
 
 func actionStartServer(c *cli.Context) error {
+	if c.Bool("foreground") && os.Getenv("GOPM_WORKER") != "1" {
+		return runGuardian(activeConfigPath)
+	}
 	suv, hdlr, err := newSupervisorHandler()
 	if err != nil {
 		log.Fatal(err)
@@ -57,9 +77,23 @@ func actionStartServer(c *cli.Context) error {
 
 	addr := cfg.Server.Addr
 	if c.Bool("foreground") {
-		suv.AutoStartPrograms()
+		stopGuardian, err := workerStartGuardian(suv.controlProbe)
+		if err != nil {
+			return err
+		}
+		defer stopGuardian()
+		suv.catchExitSignal()
+		if err := suv.AutoStartPrograms(); err != nil {
+			return err
+		}
 		log.Printf("server listen on %v", addr)
-		log.Fatal(http.ListenAndServe(addr, nil))
+		server := &http.Server{Addr: addr, Handler: nil, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second}
+		err = server.ListenAndServe()
+		cleanupErr := suv.Close()
+		if cleanupErr != nil {
+			return cleanupErr
+		}
+		return err
 	} else {
 		if checkServerStatus() == nil {
 			fmt.Println("server is already running")
@@ -70,15 +104,18 @@ func actionStartServer(c *cli.Context) error {
 		if err != nil {
 			log.Fatalf("create file %s failed: %v", logPath, err)
 		}
-		cmd := exec.Command(os.Args[0], "start-server", "-f")
+		defer logFd.Close()
+		cmd := exec.Command(os.Args[0], "--conf", activeConfigPath, "start-server", "-f")
 		cmd.Stdout = logFd
 		cmd.Stderr = logFd
 		err = cmd.Start()
 		if err != nil {
 			log.Fatal(err)
 		}
-		if err := ioutil.WriteFile("/var/run/gopm.pid", []byte(strconv.Itoa(cmd.Process.Pid)), 0644); err != nil {
-			log.Fatalln(err)
+		if err := atomicSave(filepath.Join(defaultGopmDir, "gopm.pid"), []byte(strconv.Itoa(cmd.Process.Pid))); err != nil {
+			cmd.Process.Kill()
+			cmd.Wait()
+			return err
 		}
 		select {
 		case err = <-GoFunc(cmd.Wait):
@@ -94,14 +131,34 @@ func actionStartServer(c *cli.Context) error {
 	return nil
 }
 
+func clientRequest(method, path string) (*http.Response, error) {
+	request, err := http.NewRequest(method, cfg.Client.ServerURL+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Server.HttpAuth.Enabled {
+		request.SetBasicAuth(cfg.Server.HttpAuth.User, cfg.Server.HttpAuth.Password)
+	}
+	response, err := (&http.Client{Timeout: 40 * time.Second}).Do(request)
+	if err != nil {
+		return nil, err
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		response.Body.Close()
+		return nil, fmt.Errorf("HTTP %d", response.StatusCode)
+	}
+	return response, nil
+}
+
 func actionStatus(c *cli.Context) error {
 	// res, err := goreq.Request{
 	// 	Uri: cfg.Client.ServerURL + "/api/programs",
 	// }.Do()
-	res, err := req.Get(cfg.Client.ServerURL + "/api/programs")
+	res, err := clientRequest(http.MethodGet, "/api/programs")
 	if err != nil {
 		return err
 	}
+	defer res.Body.Close()
 	var programs = make([]struct {
 		Program Program `json:"program"`
 		Status  string  `json:"status"`
@@ -109,7 +166,7 @@ func actionStatus(c *cli.Context) error {
 	// if err := res.Body.FromJsonTo(&programs); err != nil {
 	// 	return err
 	// }
-	if err := res.ToJSON(&programs); err != nil {
+	if err := json.NewDecoder(res.Body).Decode(&programs); err != nil {
 		return err
 	}
 	format := "%-23s\t%-8s\n"
@@ -127,17 +184,18 @@ func programOperate(cmd, name string) (err error, success bool) {
 	// 	Uri:    cfg.Client.ServerURL + "/api/programs/" + name + "/" + cmd,
 	// }.Do()
 
-	res, err := req.Post(cfg.Client.ServerURL + "/api/programs/" + name + "/" + cmd)
+	res, err := clientRequest(http.MethodPost, "/api/programs/"+url.PathEscape(name)+"/"+cmd)
 	if err != nil {
-		return
+		return err, false
 	}
+	defer res.Body.Close()
 	var v = struct {
 		Status int `json:"status"`
 	}{}
 	// if err = res.Body.FromJsonTo(&v); err != nil {
 	// 	return
 	// }
-	if err = res.ToJSON(&v); err != nil {
+	if err = json.NewDecoder(res.Body).Decode(&v); err != nil {
 		return
 	}
 	success = v.Status == 0
@@ -172,10 +230,11 @@ func actionStop(c *cli.Context) (err error) {
 
 func actionShutdown(c *cli.Context) error {
 	restart := c.Bool("restart")
+	path := "/api/shutdown"
 	if restart {
-		log.Fatal("Restart not implemented.")
+		path = "/api/restart"
 	}
-	ret, err := postForm("/api/shutdown", nil)
+	ret, err := postForm(path, nil)
 	if err != nil {
 		log.Fatal(err)
 	}

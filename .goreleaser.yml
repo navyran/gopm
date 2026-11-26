@@ -1,18 +1,33 @@
+version: 2
+project_name: gopm
 builds:
-  -
+  - id: gopm
+    binary: gopm
+    env:
+      - CGO_ENABLED=0
+      - GOTOOLCHAIN=local
     goos:
       - linux
       - darwin
       - windows
     goarch:
       - amd64
+      - arm64
       - arm
     goarm:
-      - 6
-      - 7
+      - '6'
+      - '7'
     ignore:
       - goos: darwin
         goarch: arm
-    flags: -tags vfs
-    hooks:
-      pre: go generate
+      - goos: windows
+        goarch: arm64
+      - goos: windows
+        goarch: arm
+    flags:
+      - -trimpath
+archives:
+  - formats: [tar.gz]
+    name_template: '{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}{{ if .Arm }}v{{ .Arm }}{{ end }}'
+checksum:
+  name_template: gopm_checksums.txt

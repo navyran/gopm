@@ -6,7 +6,7 @@ import (
 	"io"
 	"time"
 
-	log "github.com/qiniu/log"
+	log "github.com/navyran/gopm/internal/log"
 )
 
 type Bool struct {

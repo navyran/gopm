@@ -55,12 +55,15 @@ func Notify(n Params) error {
 	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", n.Token))
 	req.Header.Set("Content-Type", "application/json")
 
-	webClient := &http.Client{Timeout: 30 * time.Second}
+	webClient := &http.Client{Timeout: 10 * time.Second}
 	resp, err := webClient.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("hipchat: HTTP status %d", resp.StatusCode)
+	}
 
 	var r apiResponse
 	if err := json.NewDecoder(resp.Body).Decode(&r); err == io.EOF {

@@ -4,23 +4,25 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/ioutil"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
-	"github.com/imroc/req"
-	"github.com/qiniu/log"
+	"github.com/navyran/gopm/internal/log"
 	"github.com/urfave/cli"
 )
 
 const appID = "app_8Gji4eEAdDx"
 
 var (
-	version string = "master"
-	cfg     Configuration
+	version          string = "master"
+	cfg              Configuration
+	activeConfigPath string
 )
 
 type TagInfo struct {
@@ -31,18 +33,23 @@ type TagInfo struct {
 
 func githubLatestVersion(repo, name string) (tag TagInfo, err error) {
 	githubURL := fmt.Sprintf("https://api.github.com/repos/%s/%s/releases/latest", repo, name)
-	r := req.New()
-	h := req.Header{}
-	ghToken := os.Getenv("GITHUB_TOKEN")
-	if ghToken != "" {
-		h["Authorization"] = "token " + ghToken
-	}
-	res, err := r.Get(githubURL, h)
+	request, err := http.NewRequest(http.MethodGet, githubURL, nil)
 	if err != nil {
-		return
+		return tag, err
 	}
-	err = res.ToJSON(&tag)
-	return
+	if token := os.Getenv("GITHUB_TOKEN"); token != "" {
+		request.Header.Set("Authorization", "Bearer "+token)
+	}
+	response, err := (&http.Client{Timeout: 10 * time.Second}).Do(request)
+	if err != nil {
+		return tag, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return tag, fmt.Errorf("release query: HTTP %d", response.StatusCode)
+	}
+	err = json.NewDecoder(io.LimitReader(response.Body, 2<<20)).Decode(&tag)
+	return tag, err
 }
 
 func githubUpdate(skipConfirm bool) error {
@@ -120,7 +127,14 @@ func main() {
 	app.Before = func(c *cli.Context) error {
 		var err error
 		cfgPath := c.GlobalString("conf")
-		cfg, err = readConf(cfgPath)
+		if c.IsSet("conf") {
+			cfgPath = c.String("conf")
+		}
+		activeConfigPath, err = filepath.Abs(cfgPath)
+		if err != nil {
+			return err
+		}
+		cfg, err = readConf(activeConfigPath)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -183,7 +197,7 @@ func main() {
 			Flags: []cli.Flag{
 				cli.BoolFlag{
 					Name:  "restart, r",
-					Usage: "restart server(todo)",
+					Usage: "clean up managed processes and restart server",
 				},
 			},
 			Action: actionShutdown,
@@ -223,6 +237,8 @@ func main() {
 		},
 	}
 	if err := app.Run(os.Args); err != nil {
+		// Returned parser/transport errors may contain configuration secrets.
+		fmt.Fprintln(os.Stderr, "gopm: command failed")
 		os.Exit(1)
 	}
 }

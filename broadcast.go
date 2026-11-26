@@ -2,141 +2,114 @@ package main
 
 import (
 	"errors"
-	"io"
 	"sync"
-	"time"
-
-	"github.com/glycerine/rbuf"
-	"github.com/qiniu/log"
+	"sync/atomic"
 )
 
-// The new broadcast
-type StreamWriter struct {
-	wc     io.WriteCloser
-	stream string
-}
-
+// WriteBroadcaster 保存有界历史并发送可丢弃通知；慢订阅者不能阻塞控制路径。
 type WriteBroadcaster struct {
 	sync.Mutex
-	buf     *rbuf.FixedSizeRingBuf
-	writers map[StreamWriter]bool
+	buf     []byte
+	size    int
+	writers map[string]*chanStrWriter
 	closed  bool
+	dropped atomic.Uint64
 }
 
 func NewWriteBroadcaster(size int) *WriteBroadcaster {
 	if size <= 0 {
-		size = 4 * 1024
+		size = 4096
 	}
-	bc := &WriteBroadcaster{
-		writers: make(map[StreamWriter]bool),
-		buf:     rbuf.NewFixedSizeRingBuf(size),
-		closed:  false,
-	}
-	return bc
+	return &WriteBroadcaster{size: size, writers: make(map[string]*chanStrWriter)}
 }
-
-func (wb *WriteBroadcaster) Closed() bool {
-	return wb.closed
-}
-
-// this is main func
-func (wb *WriteBroadcaster) NewChanString(name string) chan string {
-	wb.Lock()
-	defer wb.Unlock()
-
-	wr := NewChanStrWriter()
-	if wb.closed {
-		wr.Close()
-		return nil
-	}
-	sw := StreamWriter{wc: wr, stream: name}
-	wb.writers[sw] = true
-	wr.Write(wb.buf.Bytes())
-	return wr.C
-}
-
-func (wb *WriteBroadcaster) Bytes() []byte {
-	return wb.buf.Bytes()
-}
-
-func (w *WriteBroadcaster) Write(p []byte) (n int, err error) {
+func (w *WriteBroadcaster) Closed() bool { w.Lock(); defer w.Unlock(); return w.closed }
+func (w *WriteBroadcaster) NewChanString(name string) chan string {
 	w.Lock()
 	defer w.Unlock()
-
-	// write with advance
-	w.buf.WriteAndMaybeOverwriteOldestData(p)
-
-	for sw := range w.writers {
-		// set write timeout
-		err = GoTimeout(func() error {
-			if _, err := sw.wc.Write(p); err != nil { //|| n != len(p) {
-				return errors.New("broadcast to " + sw.stream + " error")
-			}
-			return nil
-		}, time.Second*1)
-		if err != nil {
-			// On error, evict the writer
-			log.Warnf("broadcase write error: %s, %s", sw.stream, err)
-			sw.wc.Close()
-			delete(w.writers, sw)
+	wr := NewChanStrWriter()
+	if w.closed {
+		wr.Close()
+		return wr.C
+	}
+	if old := w.writers[name]; old != nil {
+		old.Close()
+	}
+	w.writers[name] = wr
+	if len(w.buf) > 0 {
+		wr.Write(w.buf)
+	}
+	return wr.C
+}
+func (w *WriteBroadcaster) Bytes() []byte {
+	w.Lock()
+	defer w.Unlock()
+	return append([]byte(nil), w.buf...)
+}
+func (w *WriteBroadcaster) Write(p []byte) (int, error) {
+	w.Lock()
+	defer w.Unlock()
+	if w.closed {
+		return 0, errors.New("broadcaster closed")
+	}
+	if len(p) >= w.size {
+		w.buf = append(w.buf[:0], p[len(p)-w.size:]...)
+	} else {
+		excess := len(w.buf) + len(p) - w.size
+		if excess > 0 {
+			copy(w.buf, w.buf[excess:])
+			w.buf = w.buf[:len(w.buf)-excess]
+		}
+		w.buf = append(w.buf, p...)
+	}
+	for _, wr := range w.writers {
+		if !wr.offer(string(p)) {
+			w.dropped.Add(1)
 		}
 	}
 	return len(p), nil
 }
-
 func (w *WriteBroadcaster) CloseWriter(name string) {
-	for sw := range w.writers {
-		if sw.stream == name {
-			sw.wc.Close()
-		}
+	w.Lock()
+	defer w.Unlock()
+	if wr := w.writers[name]; wr != nil {
+		wr.Close()
+		delete(w.writers, name)
 	}
 }
-
 func (w *WriteBroadcaster) CloseWriters() error {
 	w.Lock()
 	defer w.Unlock()
-	for sw := range w.writers {
-		sw.wc.Close()
+	for name, wr := range w.writers {
+		wr.Close()
+		delete(w.writers, name)
 	}
-	w.writers = make(map[StreamWriter]bool)
 	w.closed = true
 	return nil
 }
+func (w *WriteBroadcaster) ListenerCount() int { w.Lock(); defer w.Unlock(); return len(w.writers) }
+func (w *WriteBroadcaster) Dropped() uint64    { return w.dropped.Load() }
 
-// // nop writer
-// type NopWriter struct{}
-
-// func (*NopWriter) Write(buf []byte) (int, error) {
-// 	return len(buf), nil
-// }
-
-// type nopWriteCloser struct {
-// 	io.Writer
-// }
-
-// func (w *nopWriteCloser) Close() error { return nil }
-
-// func NopWriteCloser(w io.Writer) io.WriteCloser {
-// 	return &nopWriteCloser{w}
-// }
-
-// chan string writer
 type chanStrWriter struct {
 	C      chan string
 	closed bool
 	mu     sync.Mutex
 }
 
-func (c *chanStrWriter) Write(data []byte) (n int, err error) {
+func NewChanStrWriter() *chanStrWriter { return &chanStrWriter{C: make(chan string, 10)} }
+func (c *chanStrWriter) offer(data string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
-		return 0, errors.New("chan writer closed")
+		return false
 	}
-	c.C <- string(data) // write timeout
-	return len(data), nil
+	select {
+	case c.C <- data:
+		return true
+	default:
+		return false
+	}
 }
-
+func (c *chanStrWriter) Write(p []byte) (int, error) { c.offer(string(p)); return len(p), nil }
 func (c *chanStrWriter) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -147,47 +120,10 @@ func (c *chanStrWriter) Close() error {
 	return nil
 }
 
-func NewChanStrWriter() *chanStrWriter {
-	return &chanStrWriter{
-		C: make(chan string, 10),
-	}
-}
-
-// quick loss writer
-type QuickLossBroadcastWriter struct {
-	*WriteBroadcaster
-	bufC   chan string
-	closed bool
-}
-
-func (w *QuickLossBroadcastWriter) Write(buf []byte) (int, error) {
-	select {
-	case w.bufC <- string(buf):
-	default:
-	}
-	return len(buf), nil
-}
-
-func (w *QuickLossBroadcastWriter) Close() error {
-	if !w.closed {
-		w.closed = true
-		close(w.bufC)
-		w.WriteBroadcaster.CloseWriters()
-	}
-	return nil
-}
-
-func (w *QuickLossBroadcastWriter) drain() {
-	for data := range w.bufC {
-		w.WriteBroadcaster.Write([]byte(data))
-	}
-}
+// 所有写入均为有界内存操作，无需每个程序常驻一个转发协程。
+type QuickLossBroadcastWriter struct{ *WriteBroadcaster }
 
 func NewQuickLossBroadcastWriter(size int) *QuickLossBroadcastWriter {
-	qlw := &QuickLossBroadcastWriter{
-		WriteBroadcaster: NewWriteBroadcaster(size),
-		bufC:             make(chan string, 20),
-	}
-	go qlw.drain()
-	return qlw
+	return &QuickLossBroadcastWriter{NewWriteBroadcaster(size)}
 }
+func (w *QuickLossBroadcastWriter) Close() error { return w.CloseWriters() }

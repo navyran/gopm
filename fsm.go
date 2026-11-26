@@ -1,134 +1,134 @@
-// 研究了一天的状态机，天气也热，正当我写的即将昏迷之际，我突然醒悟了，原来状态机是这么一回事
-// - 状态比喻成 数据结构
-// - 事件比喻成 用户输入
-// - 状态转移则是函数调用
-// 如此依赖写成函数，也就是 (Orz 原来如此)
-// type FSM struct {
-// 	State 			FSMState
-// 	TransformFuncs  map[FSMState] func()
-// }
-
-// func (f *FSM) UserAction(action FSMAction) {
-// 	...
-// }
-
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"os"
 	"os/user"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/axgle/pinyin"
 	"github.com/kennygrant/sanitize"
-	"github.com/lunny/dingtalk_webhook"
+	dingtalk "github.com/lunny/dingtalk_webhook"
 	"github.com/natefinch/lumberjack"
-	"github.com/qiniu/log"
+	"github.com/navyran/gopm/internal/log"
+	"github.com/navyran/gopm/internal/managedcmd"
 	"github.com/navyran/gopm/pushover"
-	"github.com/soopsio/kexec"
 )
 
 type FSMState string
 type FSMEvent string
 type FSMHandler func()
-
+type stateChange struct {
+	old, next FSMState
+	fn        func(FSMState, FSMState)
+}
 type FSM struct {
-	mu       sync.Mutex
-	state    FSMState
-	handlers map[FSMState]map[FSMEvent]FSMHandler
-
+	mu          sync.Mutex
+	operation   sync.Mutex
+	state       FSMState
+	handlers    map[FSMState]map[FSMEvent]FSMHandler
 	StateChange func(oldState, newState FSMState)
+	changes     chan stateChange
+	notifyDone  chan struct{}
+	notifyOnce  sync.Once
 }
 
-func (f *FSM) AddHandler(state FSMState, event FSMEvent, hdlr FSMHandler) *FSM {
-	_, ok := f.handlers[state]
-	if !ok {
-		f.handlers[state] = make(map[FSMEvent]FSMHandler)
-	}
-	if _, ok = f.handlers[state][event]; ok {
-		log.Fatalf("set twice for state(%s) event(%s)", state, event)
-	}
-	f.handlers[state][event] = hdlr
-	return f
-}
-
-func (f *FSM) State() FSMState {
-	return f.state
-}
-
-func (f *FSM) SetState(newState FSMState) {
-	if f.StateChange != nil {
-		f.StateChange(f.state, newState)
-	}
-	f.state = newState
-}
-
-func (f *FSM) Operate(event FSMEvent) FSMState {
+func (f *FSM) AddHandler(state FSMState, event FSMEvent, h FSMHandler) *FSM {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-
-	eventMap := f.handlers[f.State()]
-	if eventMap == nil {
-		return f.State()
+	if f.handlers[state] == nil {
+		f.handlers[state] = make(map[FSMEvent]FSMHandler)
 	}
-	if fn, ok := eventMap[event]; ok {
+	if _, ok := f.handlers[state][event]; ok {
+		panic("duplicate FSM handler")
+	}
+	f.handlers[state][event] = h
+	return f
+}
+func (f *FSM) State() FSMState { f.mu.Lock(); defer f.mu.Unlock(); return f.state }
+func (f *FSM) SetState(next FSMState) {
+	f.mu.Lock()
+	old := f.state
+	f.state = next
+	fn := f.StateChange
+	f.mu.Unlock()
+	if old != next && fn != nil {
+		select {
+		case f.changes <- stateChange{old, next, fn}:
+		default:
+		}
+	}
+}
+func (f *FSM) Operate(event FSMEvent) FSMState {
+	f.operation.Lock()
+	defer f.operation.Unlock()
+	f.mu.Lock()
+	fn := f.handlers[f.state][event]
+	f.mu.Unlock()
+	if fn != nil {
 		fn()
 	}
 	return f.State()
 }
-
-func NewFSM(initState FSMState) *FSM {
-	return &FSM{
-		state:    initState,
-		handlers: make(map[FSMState]map[FSMEvent]FSMHandler),
-	}
+func NewFSM(state FSMState) *FSM {
+	f := &FSM{state: state, handlers: make(map[FSMState]map[FSMEvent]FSMHandler), changes: make(chan stateChange, 32), notifyDone: make(chan struct{})}
+	go func() {
+		for {
+			select {
+			case <-f.notifyDone:
+				return
+			case c := <-f.changes:
+				c.fn(c.old, c.next)
+			}
+		}
+	}()
+	return f
 }
+func (f *FSM) closeNotifications() { f.notifyOnce.Do(func() { close(f.notifyDone) }) }
 
-// Only 4 states now is enough, I think
-// 2016-09-18 now five
 var (
-	Running   = FSMState("running")
-	Stopped   = FSMState("stopped")
-	Fatal     = FSMState("fatal")
-	RetryWait = FSMState("retry wait")
-	Stopping  = FSMState("stopping")
-
+	Running      = FSMState("running")
+	Stopped      = FSMState("stopped")
+	Fatal        = FSMState("fatal")
+	RetryWait    = FSMState("retry wait")
+	Stopping     = FSMState("stopping")
 	StartEvent   = FSMEvent("start")
 	StopEvent    = FSMEvent("stop")
 	RestartEvent = FSMEvent("restart")
 )
 
 type Program struct {
-	Name          string   `yaml:"name" json:"name"`
-	Command       string   `yaml:"command" json:"command"`
-	Environ       []string `yaml:"environ" json:"environ"`
-	Dir           string   `yaml:"directory" json:"directory"`
-	StartAuto     bool     `yaml:"start_auto" json:"startAuto"`
-	StartRetries  int      `yaml:"start_retries" json:"startRetries"`
-	StartSeconds  int      `yaml:"start_seconds,omitempty" json:"startSeconds"`
-	StopTimeout   int      `yaml:"stop_timeout,omitempty" json:"stopTimeout"`
+	Name        string   `yaml:"name" json:"name"`
+	Command     string   `yaml:"command" json:"command"`
+	StopCommand string   `yaml:"stop_command,omitempty" json:"stopCommand,omitempty"`
+	Environ     []string `yaml:"environ" json:"environ"`
+	Dir         string   `yaml:"directory" json:"directory"`
+	StartAuto   bool     `yaml:"start_auto" json:"startAuto"`
+	// StartRetries is the number of additional attempts per explicit start;
+	// successful starts and long runtimes do not reset the budget.
+	StartRetries int `yaml:"start_retries" json:"startRetries"`
+	// StartSeconds is retained for compatibility. Quick exits consume the same
+	// retry budget, rather than becoming fatal before the first retry.
+	StartSeconds  int `yaml:"start_seconds,omitempty" json:"startSeconds"`
+	StopTimeout   int `yaml:"stop_timeout,omitempty" json:"stopTimeout"`
 	retryCount    int
 	User          string        `yaml:"user,omitempty" json:"user"`
 	Notifications Notifications `yaml:"notifications,omitempty" json:"-"`
 	WebHook       WebHook       `yaml:"webhook,omitempty" json:"-"`
 }
-
 type Notifications struct {
 	Pushover struct {
 		ApiKey string   `yaml:"api_key"`
 		Users  []string `yaml:"users"`
 	} `yaml:"pushover,omitempty"`
-
 	Dingtalk struct {
 		Groups []struct {
 			Secret  string   `yaml:"secret"`
@@ -136,7 +136,6 @@ type Notifications struct {
 		} `yaml:"groups"`
 	} `yaml:"dingtalk,omitempty"`
 }
-
 type WebHook struct {
 	Github struct {
 		Secret string `yaml:"secret"`
@@ -145,6 +144,11 @@ type WebHook struct {
 	Timeout int    `yaml:"timeout"`
 }
 
+// Timeouts are seconds, capped at 24 hours; retries are capped at 1000.
+// These bounds also keep duration conversion safe on 32-bit platforms.
+const maxProgramSeconds = 24 * 60 * 60
+const maxProgramRetries = 1000
+
 func (p *Program) Check() error {
 	if p.Name == "" {
 		return errors.New("Program name empty")
@@ -152,326 +156,478 @@ func (p *Program) Check() error {
 	if p.Command == "" {
 		return errors.New("Program command empty")
 	}
-	// Disable check, for Dir may contains env-vars
-	//if p.Dir != "" && !IsDir(p.Dir) {
-	//	return fmt.Errorf("Program dir(%s) not exists", p.Dir)
-	//}
+	if p.StartRetries < 0 || p.StartRetries > maxProgramRetries {
+		return errors.New("start_retries must be between 0 and 1000")
+	}
+	for name, seconds := range map[string]int{"start_seconds": p.StartSeconds, "stop_timeout": p.StopTimeout, "webhook.timeout": p.WebHook.Timeout} {
+		if seconds < 0 || seconds > maxProgramSeconds {
+			return fmt.Errorf("%s must be between 0 and 86400 seconds", name)
+		}
+	}
 	return nil
 }
-
-func (p *Program) RunNotification(state FSMState) {
-	notis := []Notifications{}
-	notis = append(notis, cfg.Notifications)
-	t := time.Now().Format("2006-01-02 15:04:05")
-	host := ""
-	if cfg.Server.Name != "" {
-		host = cfg.Server.Name
-	} else {
+func (p *Program) RunNotification(state FSMState) { p.runNotification(state, cfg) }
+func (p *Program) runNotification(state FSMState, config Configuration) {
+	host := config.Server.Name
+	if host == "" {
 		host, _ = os.Hostname()
 	}
-	msg := fmt.Sprintf("[%s] %s: \"%s\" changed: \"%s\"", t, host, p.Name, state)
+	msg := fmt.Sprintf("[%s] %s: %q changed: %q", time.Now().Format("2006-01-02 15:04:05"), host, p.Name, state)
 	if state == RetryWait {
 		msg += " retryCount:" + strconv.Itoa(p.retryCount)
 	}
-	for _, noti := range notis {
-		po := noti.Pushover
-		if po.ApiKey != "" && len(po.Users) > 0 {
-			for _, user := range po.Users {
-				err := pushover.Notify(pushover.Params{
-					Token:   po.ApiKey,
-					User:    user,
-					Title:   "gopm",
-					Message: msg,
-				})
-				if err != nil {
-					log.Warnf("pushover error: %v", err)
-				}
-			}
-		}
-
-		pw := noti.Dingtalk
-		if len(pw.Groups) > 0 {
-			for _, group := range pw.Groups {
-				ding := dingtalk.NewWebhook(group.Secret)
-				err := ding.SendTextMsg(msg, false, group.Mobiles...)
-				if err != nil {
-					log.Error("钉钉通知失败:", msg, err)
-				}
+	noti := config.Notifications
+	for _, u := range noti.Pushover.Users {
+		if noti.Pushover.ApiKey != "" {
+			if err := pushover.Notify(pushover.Params{Token: noti.Pushover.ApiKey, User: u, Title: "gopm", Message: msg}); err != nil {
+				log.Warn("pushover notification failed")
 			}
 		}
 	}
+	for _, group := range noti.Dingtalk.Groups {
+		if err := dingtalk.NewWebhook(group.Secret).SendTextMsg(msg, false, group.Mobiles...); err != nil {
+			log.Warn("dingtalk notification failed")
+		}
+	}
 }
+func IsRoot() bool { u, err := user.Current(); return err == nil && u.Username == "root" }
 
-func IsRoot() bool {
-	u, err := user.Current()
-	return err == nil && u.Username == "root"
+type processCompletion struct {
+	done chan struct{}
+	ping chan chan struct{}
+	err  error // published by closing done
 }
 
 type Process struct {
 	*FSM       `json:"-"`
 	Program    `json:"program"`
-	cmd        *kexec.KCommand
+	cmd        *managedcmd.Command
+	stopAux    *managedcmd.Command       // retained on incomplete helper cleanup; blocks admission
 	Stdout     *QuickLossBroadcastWriter `json:"-"`
 	Stderr     *QuickLossBroadcastWriter `json:"-"`
 	Output     *QuickLossBroadcastWriter `json:"-"`
 	OutputFile io.WriteCloser            `json:"-"`
-	stopC      chan syscall.Signal
+	Status     string                    `json:"status"`
+	mu         sync.Mutex
+	desired    bool
+	closed     bool
+	cancel     context.CancelFunc
+	done       *processCompletion
+	lastErr    error
 	retryLeft  int
-	Status     string `json:"status"`
-
-	mu sync.Mutex
 }
 
-// FIXME(ssx): maybe need to return error
-func (p *Process) buildCommand() *kexec.KCommand {
-	cmd := kexec.CommandString(p.Command)
-	// cmd := kexec.Command(p.Command[0], p.Command[1:]...)
+func (p *Process) transition(s FSMState) {
+	p.mu.Lock()
+	p.Status = string(s)
+	p.mu.Unlock()
+	p.FSM.SetState(s)
+}
+func (p *Process) MarshalJSON() ([]byte, error) {
+	p.mu.Lock()
+	pg := p.Program
+	pg.Environ = append([]string(nil), p.Environ...)
+	status := p.Status
+	p.mu.Unlock()
+	return json.Marshal(struct {
+		Program Program `json:"program"`
+		Status  string  `json:"status"`
+	}{pg, status})
+}
+func (p *Process) Desired() bool { p.mu.Lock(); defer p.mu.Unlock(); return p.desired }
+func (p *Process) PID() int {
+	p.mu.Lock()
+	cmd := p.cmd
+	p.mu.Unlock()
+	if cmd == nil {
+		return 0
+	}
+	return cmd.PID()
+}
+func (p *Process) IsRunning() bool {
+	s := p.State()
+	return s == Running || s == RetryWait || s == Stopping
+}
+func (p *Process) buildCommand() (*managedcmd.Command, error) {
+	if err := p.Program.Check(); err != nil {
+		return nil, err
+	}
+	cmd := managedcmd.CommandString(p.Command)
 	logDir := filepath.Join(defaultGopmDir, "log", sanitize.Name(pinyin.Convert(p.Name)))
-	if !IsDir(logDir) {
-		os.MkdirAll(logDir, 0755)
+	if err := os.MkdirAll(logDir, 0755); err != nil {
+		return nil, errors.New("create program log directory failed")
 	}
-	var fout io.Writer
-	var err error
-	// p.OutputFile, err = os.OpenFile(filepath.Join(logDir, "output.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-	// p.OutputFile = NewRotate(filepath.Join(logDir, "output.log"))
-	p.OutputFile = &lumberjack.Logger{
-		Filename:   filepath.Join(logDir, "output.log"),
-		MaxSize:    1024,
-		MaxAge:     14,
-		MaxBackups: 14,
-		Compress:   false,
-		LocalTime:  true,
-	}
-
-	if err != nil {
-		log.Warn("create stdout log failed:", err)
-		fout = ioutil.Discard
-	} else {
-		fout = p.OutputFile
-	}
-	cmd.Stdout = io.MultiWriter(p.Stdout, p.Output, fout)
-	cmd.Stderr = io.MultiWriter(p.Stderr, p.Output, fout)
-	// config environ
-	cmd.Env = os.Environ() // inherit current vars
-	environ := map[string]string{}
+	out := &lumberjack.Logger{Filename: filepath.Join(logDir, "output.log"), MaxSize: 1024, MaxAge: 14, MaxBackups: 14, LocalTime: true}
+	p.mu.Lock()
+	p.OutputFile = out
+	p.mu.Unlock()
+	cmd.Stdout = io.MultiWriter(p.Stdout, p.Output, out)
+	cmd.Stderr = io.MultiWriter(p.Stderr, p.Output, out)
+	cmd.Env = os.Environ()
 	if p.User != "" {
-		if !IsRoot() {
-			log.Warnf("detect not root, can not switch user")
-		} else if err := cmd.SetUser(p.User); err != nil {
-			log.Warnf("[%s] chusr to %s failed, %v", p.Name, p.User, err)
-		} else {
-			var homeDir string
-			switch runtime.GOOS {
-			case "linux":
-				homeDir = "/home/" + p.User // FIXME(ssx): maybe there is a better way
-			case "darwin":
-				homeDir = "/Users/" + p.User
-			}
-			cmd.Env = append(cmd.Env, "HOME="+homeDir, "USER="+p.User)
-			environ["HOME"] = homeDir
-			environ["USER"] = p.User
+		if err := cmd.SetUser(p.User); err != nil {
+			return nil, errors.New("configure program user failed")
 		}
+		u, err := user.Lookup(p.User)
+		if err != nil {
+			return nil, errors.New("lookup program user failed")
+		}
+		cmd.Env = append(cmd.Env, "HOME="+u.HomeDir, "USER="+u.Username)
 	}
 	cmd.Env = append(cmd.Env, p.Environ...)
-	mapping := func(key string) string {
-		val := os.Getenv(key)
-		if val != "" {
-			return val
+	env := map[string]string{}
+	for _, s := range cmd.Env {
+		if i := strings.IndexByte(s, '='); i >= 0 {
+			env[s[:i]] = s[i+1:]
 		}
-		return environ[key]
 	}
-	cmd.Dir = os.Expand(p.Dir, mapping)
+	cmd.Dir = os.Expand(p.Dir, func(k string) string { return env[k] })
 	if strings.HasPrefix(cmd.Dir, "~") {
-		cmd.Dir = mapping("HOME") + cmd.Dir[1:]
+		cmd.Dir = env["HOME"] + cmd.Dir[1:]
 	}
-	log.Infof("[%s] use dir: %s\n", p.Name, cmd.Dir)
-	return cmd
+	absoluteDir, err := filepath.Abs(cmd.Dir)
+	if err != nil {
+		return nil, errors.New("resolve program directory failed")
+	}
+	cmd.Dir = absoluteDir
+	return cmd, nil
 }
 
-func (p *Process) waitNextRetry() {
-	if p.OutputFile != nil {
-		p.OutputFile.Close()
+// Clamp before conversion even for callers that bypass Program.Check.
+func (p *Process) stopGrace() time.Duration {
+	seconds := p.StopTimeout
+	if seconds <= 0 {
+		seconds = 3
 	}
-	p.SetState(RetryWait)
-	if p.retryLeft <= 0 {
-		p.retryLeft = p.StartRetries
-		p.SetState(Fatal)
-		p.cmd = nil
+	if seconds > maxProgramSeconds {
+		seconds = maxProgramSeconds
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+type stopCommandResult struct{ runErr, cleanupErr error }
+
+// stopOwned shares one grace deadline between the application stop command and
+// the main process. Both containers are killed/verified concurrently at expiry.
+func (p *Process) stopOwned(main *managedcmd.Command) error {
+	grace := p.stopGrace()
+	if p.StopCommand == "" {
+		return main.Stop(grace)
+	}
+	deadline := time.Now().Add(grace)
+	aux := managedcmd.CommandString(p.StopCommand)
+	aux.Dir = main.Dir
+	aux.Env = append([]string(nil), main.Env...)
+	aux.Stdout = main.Stdout
+	aux.Stderr = main.Stderr
+	if p.User != "" {
+		if err := aux.SetUser(p.User); err != nil {
+			log.Warn("configure stop command user failed")
+			return main.Stop(0)
+		}
+	}
+	p.mu.Lock()
+	p.stopAux = aux
+	p.mu.Unlock()
+	helperDone := make(chan stopCommandResult, 1)
+	mainDone := make(chan error, 1)
+	beginMain := make(chan time.Duration, 1)
+	go func() {
+		timer := time.NewTimer(time.Until(deadline))
+		defer timer.Stop()
+		var remaining time.Duration
+		select {
+		case remaining = <-beginMain:
+		case <-timer.C:
+		}
+		if remaining > 0 {
+			waited := make(chan error, 1)
+			go func() { waited <- main.Wait() }()
+			timer := time.NewTimer(remaining)
+			select {
+			case <-waited:
+			case <-timer.C:
+			}
+			timer.Stop()
+		}
+		mainDone <- main.Stop(0)
+	}()
+	go func() {
+		result := stopCommandResult{runErr: aux.Start()}
+		if result.runErr == nil {
+			waited := make(chan error, 1)
+			go func() { waited <- aux.Wait() }()
+			timer := time.NewTimer(time.Until(deadline))
+			select {
+			case result.runErr = <-waited:
+			case <-timer.C:
+				result.runErr = context.DeadlineExceeded
+			}
+			timer.Stop()
+			result.cleanupErr = aux.Stop(0)
+		}
+		helperDone <- result
+	}()
+	// managedcmd has a separate three-second kill verification bound. Do not
+	// report success if a start hook or either cleanup exceeds that bound.
+	limit := time.NewTimer(time.Until(deadline) + 3250*time.Millisecond)
+	defer limit.Stop()
+	var mainErr, helperErr error
+	for mainDone != nil || helperDone != nil {
+		select {
+		case result := <-helperDone:
+			helperDone = nil
+			helperErr = result.cleanupErr
+			if result.runErr != nil {
+				log.Warn("application stop command failed; forcing main container cleanup")
+			}
+			remaining := time.Until(deadline)
+			if remaining < 0 || result.runErr != nil || helperErr != nil {
+				remaining = 0
+			}
+			beginMain <- remaining
+			if helperErr == nil {
+				p.mu.Lock()
+				p.stopAux = nil
+				p.mu.Unlock()
+			}
+		case mainErr = <-mainDone:
+			mainDone = nil
+		case <-limit.C:
+			return errors.New("process: stop command or container cleanup exceeded deadline")
+		}
+	}
+	return errors.Join(mainErr, helperErr)
+}
+
+func (p *Process) closeOutput() {
+	p.mu.Lock()
+	out := p.OutputFile
+	p.OutputFile = nil
+	p.mu.Unlock()
+	if out != nil {
+		out.Close()
+	}
+}
+func (p *Process) startCommand() {
+	p.mu.Lock()
+	if p.closed || p.done != nil || p.cmd != nil || p.stopAux != nil {
+		p.mu.Unlock()
 		return
 	}
-	p.retryLeft -= 1
+	ctx, cancel := context.WithCancel(context.Background())
+	done := &processCompletion{done: make(chan struct{}), ping: make(chan chan struct{})}
+	p.cancel = cancel
+	p.done = done
+	p.desired = true
+	p.retryLeft = p.StartRetries
+	p.lastErr = nil
+	p.Status = string(Running)
+	p.FSM.SetState(Running)
+	p.mu.Unlock()
+	go p.run(ctx, done)
+}
+func (p *Process) run(ctx context.Context, done *processCompletion) {
+	var finalErr error
+	defer func() {
+		p.closeOutput()
+		p.mu.Lock()
+		p.desired = false
+		p.lastErr = finalErr
+		p.cancel = nil
+		p.done = nil
+		// Close under the same lock as admission: a new run cannot overtake this completion.
+		done.err = finalErr
+		close(done.done)
+		p.mu.Unlock()
+	}()
+	for {
+		if ctx.Err() != nil {
+			p.transition(Stopped)
+			return
+		}
+		cmd, err := p.buildCommand()
+		if err == nil {
+			p.mu.Lock()
+			p.cmd = cmd
+			p.mu.Unlock()
+			err = cmd.Start()
+		}
+		if err == nil {
+			p.transition(Running)
+			exited := make(chan error, 1)
+			go func() { exited <- cmd.Wait() }()
+		waitExit:
+			for {
+				select {
+				case ack := <-done.ping:
+					close(ack)
+				case <-ctx.Done():
+					p.transition(Stopping)
+					finalErr = p.stopOwned(cmd)
+					if finalErr != nil {
+						p.transition(Fatal)
+					} else {
+						p.mu.Lock()
+						p.cmd = nil
+						p.mu.Unlock()
+						p.transition(Stopped)
+					}
+					return
+				case err = <-exited:
+					// The shell may have exited while descendants still own the group.
+					if cleanupErr := cmd.Stop(0); cleanupErr != nil {
+						finalErr = cleanupErr
+						p.transition(Fatal)
+						return
+					}
+					break waitExit
+				}
+			}
+		}
+		p.mu.Lock()
+		p.cmd = nil
+		p.mu.Unlock()
+		p.closeOutput()
+		if ctx.Err() != nil {
+			p.transition(Stopped)
+			return
+		}
+		p.mu.Lock()
+		retry := p.retryLeft > 0
+		if retry {
+			p.retryLeft--
+			p.Program.retryCount++
+		}
+		p.mu.Unlock()
+		if !retry {
+			p.transition(Fatal)
+			return
+		}
+		p.transition(RetryWait)
+		timer := time.NewTimer(2 * time.Second)
+	retryDelay:
+		for {
+			select {
+			case ack := <-done.ping:
+				close(ack)
+			case <-ctx.Done():
+				timer.Stop()
+				p.transition(Stopped)
+				return
+			case <-timer.C:
+				break retryDelay
+			}
+		}
+	}
+}
+func (p *Process) Stop(ctx context.Context) error {
+	p.mu.Lock()
+	p.desired = false
+	cancel, done := p.cancel, p.done
+	prior := p.lastErr
+	if done == nil {
+		if prior == nil {
+			p.Status = string(Stopped)
+			p.FSM.SetState(Stopped)
+		}
+		p.mu.Unlock()
+		return prior
+	}
+	p.mu.Unlock()
+	cancel()
 	select {
-	case <-time.After(2 * time.Second): // TODO: need put it into Program
-		p.startCommand()
-	case <-p.stopC:
-		p.stopCommand()
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-done.done:
+		return done.err
+	}
+}
+
+// Ping checks that the lifecycle owner can service a control message. A stalled
+// start hook, platform stop, or owner loop therefore fails the caller's deadline.
+func (p *Process) Ping(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	run := p.done
+	residual := p.cmd != nil || p.stopAux != nil
+	p.mu.Unlock()
+	if run == nil {
+		if residual {
+			return errors.New("process: uncleared owned container")
+		}
+		return nil
+	}
+	ack := make(chan struct{})
+	select {
+	case run.ping <- ack:
+	case <-run.done:
+		return run.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case <-ack:
+		return nil
+	case <-run.done:
+		return run.err
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
 func (p *Process) stopCommand() {
+	ctx, cancel := context.WithTimeout(context.Background(), p.stopGrace()+4*time.Second)
+	defer cancel()
+	_ = p.Stop(ctx)
+}
+func (p *Process) Operate(event FSMEvent) FSMState {
+	switch event {
+	case StartEvent:
+		p.startCommand()
+	case StopEvent:
+		p.stopCommand()
+	case RestartEvent:
+		ctx, cancel := context.WithTimeout(context.Background(), p.stopGrace()+4*time.Second)
+		err := p.Stop(ctx)
+		cancel()
+		if err == nil {
+			p.startCommand()
+		}
+	}
+	return p.State()
+}
+func (p *Process) Close() error {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	defer p.SetState(Stopped)
-	if p.cmd == nil {
-		return
+	p.closed = true
+	p.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), p.stopGrace()+4*time.Second)
+	defer cancel()
+	if err := p.Stop(ctx); err != nil {
+		return err
 	}
-
-	p.SetState(Stopping)
-	if p.cmd.Process != nil {
-		stopch := make(chan bool)
-		go func() {
-			p.cmd.Process.Signal(syscall.SIGTERM)
-			stopch <- true
-		}()
-		select {
-		case <-stopch: // TODO(ssx): add it to config
-			log.Println(p.Name, "停止完成")
-		case <-time.After(10 * time.Second):
-			log.Println(p.Name, "停止超时，强制 kill")
-			p.cmd.Process.Signal(syscall.SIGKILL)
-		}
-	}
-	select {
-	case <-GoFunc(p.cmd.Wait):
-		p.RunNotification(FSMState("quit normally"))
-		log.Printf("program(%s) quit normally", p.Name)
-	case <-time.After(time.Duration(p.StopTimeout) * time.Second): // TODO: add 3s to config
-		p.RunNotification(FSMState("terminate all"))
-		log.Printf("program(%s) terminate all", p.Name)
-		p.cmd.Terminate(syscall.SIGKILL) // cleanup
-	}
-	err := p.cmd.Wait() // This is OK, because Signal KILL will definitely work
-	prefixStr := "\n--- GOPM LOG " + time.Now().Format("2006-01-02 15:04:05")
-	if err == nil {
-		io.WriteString(p.cmd.Stderr, fmt.Sprintf("%s exit success ---\n\n", prefixStr))
-	} else {
-		io.WriteString(p.cmd.Stderr, fmt.Sprintf("%s exit %v ---\n\n", prefixStr, err))
-	}
-	if p.OutputFile != nil {
-		p.OutputFile.Close()
-		p.OutputFile = nil
-	}
-	p.cmd = nil
+	p.closeNotifications()
+	p.Stdout.Close()
+	p.Stderr.Close()
+	p.Output.Close()
+	return nil
 }
-
-func (p *Process) IsRunning() bool {
-	return p.State() == Running || p.State() == RetryWait
-}
-
-func (p *Process) startCommand() {
-	// p.Stdout.Reset()
-	// p.Stderr.Reset()
-	// p.Output.Reset() // Donot reset because log is still needed.
-	log.Printf("start cmd(%s): %s", p.Name, p.Command)
-	p.cmd = p.buildCommand()
-
-	p.SetState(Running)
-	if err := p.cmd.Start(); err != nil {
-		log.Warnf("program %s start failed: %v", p.Name, err)
-		p.SetState(Fatal)
-		p.cmd = nil
-		return
-	}
-	// 如果是running状态，重置 retryLeft
-	p.retryLeft = p.StartRetries
-	go func() {
-		errC := GoFunc(p.cmd.Wait)
-		startTime := time.Now()
-		select {
-		case <-errC:
-			// if p.cmd.Wait() returns, it means program and its sub process all quited. no need to kill again
-			// func Wait() will only return when program session finishs. (Only Tested on mac)
-			log.Printf("program(%s) finished, time used %v", p.Name, time.Since(startTime))
-			if time.Since(startTime) < time.Duration(p.StartSeconds)*time.Second {
-				if p.retryLeft == p.StartRetries { // If first time quit so fast, just set to fatal
-					p.SetState(Fatal)
-					p.cmd = nil
-					p.RunNotification(Fatal)
-					log.Printf("program(%s) exit too quick, status -> fatal", p.Name)
-					return
-				}
-			}
-
-			p.waitNextRetry()
-		case <-p.stopC:
-			log.Println("recv stop command")
-			p.stopCommand() // clean up all process
-		}
-
-	}()
-}
-
 func NewProcess(pg Program) *Process {
-	outputBufferSize := 24 * 1024 // 24K
-	pr := &Process{
-		FSM:       NewFSM(Stopped),
-		Program:   pg,
-		stopC:     make(chan syscall.Signal),
-		retryLeft: pg.StartRetries,
-		Status:    string(Stopped),
-		Output:    NewQuickLossBroadcastWriter(outputBufferSize),
-		Stdout:    NewQuickLossBroadcastWriter(outputBufferSize),
-		Stderr:    NewQuickLossBroadcastWriter(outputBufferSize),
+	if pg.StartSeconds == 0 {
+		pg.StartSeconds = 3
 	}
-	pr.StateChange = func(_, newStatus FSMState) {
-		pr.Status = string(newStatus)
-		// TODO: status need to filter with config, not hard coded.
-		// if newStatus == Fatal {
-		if newStatus == RetryWait {
-			pr.Program.retryCount++
-		}
-		go pr.Program.RunNotification(newStatus)
-		// }
+	if pg.StopTimeout == 0 {
+		pg.StopTimeout = 3
 	}
-	if pr.StartSeconds <= 0 {
-		pr.StartSeconds = 3
+	p := &Process{FSM: NewFSM(Stopped), Program: pg, Status: string(Stopped), Output: NewQuickLossBroadcastWriter(24 * 1024), Stdout: NewQuickLossBroadcastWriter(24 * 1024), Stderr: NewQuickLossBroadcastWriter(24 * 1024)}
+	notificationConfig := cfg
+	p.StateChange = func(_, next FSMState) {
+		p.mu.Lock()
+		snapshot := p.Program
+		p.mu.Unlock()
+		snapshot.runNotification(next, notificationConfig)
 	}
-	if pr.StopTimeout <= 0 {
-		pr.StopTimeout = 3
-	}
-
-	pr.AddHandler(Stopped, StartEvent, func() {
-		pr.retryLeft = pr.StartRetries
-		pr.startCommand()
-	})
-	pr.AddHandler(Fatal, StartEvent, pr.startCommand)
-
-	pr.AddHandler(Running, StopEvent, func() {
-		select {
-		case pr.stopC <- syscall.SIGTERM:
-		case <-time.After(200 * time.Millisecond):
-		}
-	}).AddHandler(Running, RestartEvent, func() {
-		go func() {
-			pr.Operate(StopEvent)
-			// TODO: start laterly
-			time.Sleep(1 * time.Second)
-			pr.Operate(StartEvent)
-		}()
-	})
-	return pr
-}
-
-func init() {
-	// pg := Program{
-	// 	Name:    "demo",
-	// 	Command: "echo hello world && sleep 1 && echo end",
-	// }
-	// proc := NewProcess(pg)
-	// log.Println(proc.State())
-
-	// proc.Operate(StartEvent)
-	// log.Println(proc.State())
-	// time.Sleep(2 * time.Second)
-	// log.Println(proc.State())
-	// proc.Operate(StopEvent)
-	// time.Sleep(1 * time.Second)
-	// log.Println(proc.State())
-	// log.Println(light.State)
-	// light.AddHandler(Opened, Close, func() {
-	// 	log.Println("Close light")
-	// 	light.State = Closed
-	// })
-	// light.Operate(Close)
-	// log.Println(light.State)
+	return p
 }

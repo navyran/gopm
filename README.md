@@ -1,5 +1,5 @@
 # gopm
-Go process manager, based on [codeskyblue/gosuv](https://github.com/codeskyblue/gosuv).
+Go process manager with a web control interface.
 
 [中文README](README_ZH.md) 不是很全，能看懂英文的还是尽量看英文
 
@@ -82,7 +82,9 @@ $ gopm start test
 Open web <http://localhost:11313> to see the manager page. And follow the gif to add a program to gopm.
 
 
-![gopm web](docs/gosuv.gif)
+Historical upstream demo:
+
+![Historical upstream demo](docs/gosuv.gif)
 
 ## Configuration
 Default config file stored in directory `$HOME/.gopm/`, Set env-var `GOPM_HOME_DIR` can change config file store directory.
@@ -171,6 +173,10 @@ This part is set in the `programs.yml`, take look the example
 
 ## Alternative
 - Go implementation of supervisor <https://github.com/ochinchina/supervisord>
+
+## Acknowledgments
+
+Based on [codeskyblue/gosuv](https://github.com/codeskyblue/gosuv), originally written by codeskyblue, with distributed management contributions from [ihaiker/distributed-gosuv](https://github.com/ihaiker/distributed-gosuv).
 
 ## LICENSE
 [MIT](LICENSE)

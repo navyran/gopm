@@ -1,0 +1,14 @@
+<!-- Review and replace every placeholder before installation with WinSW. -->
+<service>
+  <id>gopm</id>
+  <name>gopm guardian</name>
+  <description>Runs the guardian; the guardian owns its worker and managed Jobs.</description>
+  <executable>BINARY_ABSOLUTE_PATH</executable>
+  <arguments>--conf &quot;CONFIG_ABSOLUTE_PATH&quot; start-server -f</arguments>
+  <workingdirectory>WORKDIR_ABSOLUTE_PATH</workingdirectory>
+  <logpath>LOGDIR_ABSOLUTE_PATH</logpath>
+  <log mode="roll-by-size"><sizeThreshold>10240</sizeThreshold><keepFiles>5</keepFiles></log>
+  <stoptimeout>30sec</stoptimeout>
+  <onfailure action="restart" delay="30 sec"/>
+  <resetfailure>1 hour</resetfailure>
+</service>

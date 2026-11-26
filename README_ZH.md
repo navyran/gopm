@@ -17,7 +17,9 @@ gopm 是GO语言重写的类supervisor的一个进程管理程序，简单易用
 
 默认端口 11113  本机测试请使用[http://localhost:11313](http://localhost:11313)
 
-![RunImage](docs/gosuv.gif)
+原始上游版本的历史操作演示：
+
+![上游历史操作演示](docs/gosuv.gif)
 
 ## 配置
 默认配置文件都放在 `$HOME/.gopm/`

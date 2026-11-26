@@ -1,11 +1,10 @@
 package main
 
 import (
-	"io/ioutil"
+	"errors"
 	"os"
-	"path/filepath"
 
-	"github.com/go-yaml/yaml"
+	"gopkg.in/yaml.v2"
 )
 
 type Configuration struct {
@@ -20,30 +19,26 @@ type Configuration struct {
 		Master string `yaml:"master"`
 	} `yaml:"server,omitempty"`
 	Notifications Notifications `yaml:"notifications,omitempty" json:"-"`
-
-	Client struct {
+	Client        struct {
 		ServerURL string `yaml:"server_url"`
 	}
 }
 
+// readConf 仅首次创建默认配置，读取已有配置不重写用户文件。
 func readConf(filename string) (c Configuration, err error) {
-	// initial default value
-	c.Server.Addr = ":11313" // in memory of 08-31 13:13
+	c.Server.Addr = ":11313"
 	c.Client.ServerURL = "http://localhost:11313"
-
-	data, err := ioutil.ReadFile(filename)
+	data, err := os.ReadFile(filename)
+	if errors.Is(err, os.ErrNotExist) {
+		data, err = yaml.Marshal(c)
+		if err == nil {
+			err = atomicSave(filename, data)
+		}
+		return c, err
+	}
 	if err != nil {
-		data = []byte("")
+		return c, err
 	}
 	err = yaml.Unmarshal(data, &c)
-	if err != nil {
-		return
-	}
-	cfgDir := filepath.Dir(filename)
-	if !IsDir(cfgDir) {
-		os.MkdirAll(cfgDir, 0755)
-	}
-	data, _ = yaml.Marshal(c)
-	err = ioutil.WriteFile(filename, data, 0644)
-	return
+	return c, err
 }

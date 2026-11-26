@@ -1,33 +1,56 @@
 package gops
 
 import (
+	"context"
 	"errors"
 	"fmt"
-	"os/exec"
-	"strconv"
-	"strings"
+	"time"
 
-	mps "github.com/mitchellh/go-ps"
+	"github.com/shirou/gopsutil/v4/process"
 )
 
+// Process retains the original process identity interface.
 type Process struct {
-	mps.Process
-}
-
-func NewProcess(pid int) (p Process, err error) {
-	mp, err := mps.FindProcess(pid)
-	if err != nil {
-		return
+	Process interface {
+		Pid() int
+		PPid() int
+		Executable() string
 	}
-	return Process{
-		Process: mp,
-	}, nil
 }
 
-// func (p *Process) Mem() (m sigar.ProcMem, err error) {
-// 	err = m.Get(p.Pid())
-// 	return
-// }
+func (p Process) Pid() int           { return p.Process.Pid() }
+func (p Process) PPid() int          { return p.Process.PPid() }
+func (p Process) Executable() string { return p.Process.Executable() }
+
+type identity struct {
+	pid, ppid int
+	name      string
+}
+
+func (p identity) Pid() int           { return p.pid }
+func (p identity) PPid() int          { return p.ppid }
+func (p identity) Executable() string { return p.name }
+
+// Sampling is best effort and never waits for a CPU measurement interval.
+const sampleTimeout = 750 * time.Millisecond
+
+func NewProcess(pid int) (Process, error) {
+	if pid <= 0 {
+		return Process{}, errors.New("invalid process ID")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), sampleTimeout)
+	defer cancel()
+	p, err := process.NewProcessWithContext(ctx, int32(pid))
+	if err != nil {
+		return Process{}, err
+	}
+	ppid, err := p.PpidWithContext(ctx)
+	if err != nil {
+		return Process{}, err
+	}
+	name, _ := p.NameWithContext(ctx)
+	return Process{identity{pid, int(ppid), name}}, nil
+}
 
 type ProcInfo struct {
 	Pid  int     `json:"pid"`
@@ -41,61 +64,104 @@ func (pi *ProcInfo) Add(add ProcInfo) {
 	pi.PCpu += add.PCpu
 }
 
-// CPU Percent * 100
-// only linux and darwin works
-func (p *Process) ProcInfo() (pi ProcInfo, err error) {
-	pi.Pid = p.Pid()
-	cmd := exec.Command("ps", "-o", "pcpu,rss", "-p", strconv.Itoa(p.Pid()))
-	output, err := cmd.Output()
-	if err != nil {
-		err = errors.New("ps err: " + err.Error())
-		return
-	}
-
-	fields := strings.SplitN(string(output), "\n", 2)
-	if len(fields) != 2 {
-		err = errors.New("parse ps command out format error")
-		return
-	}
-	_, err = fmt.Sscanf(fields[1], "%f %d", &pi.PCpu, &pi.Rss)
-	pi.Rss *= 1024
-	return
+// ProcInfo reports RSS in bytes and CPU as a percentage (100 is one core).
+func (p *Process) ProcInfo() (ProcInfo, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), sampleTimeout)
+	defer cancel()
+	return p.procInfo(ctx)
 }
 
-// Get all child process
-func (p *Process) Children(recursive bool) (cps []Process) {
-	pses, err := mps.Processes()
+func (p *Process) procInfo(ctx context.Context) (pi ProcInfo, err error) {
+	if p == nil || p.Process == nil {
+		return pi, errors.New("missing process")
+	}
+	pi.Pid = p.Pid()
+	proc, err := process.NewProcessWithContext(ctx, int32(p.Pid()))
 	if err != nil {
-		return
+		return pi, err
 	}
-	pidMap := make(map[int][]mps.Process, 0)
-	for _, p := range pses {
-		pidMap[p.PPid()] = append(pidMap[p.PPid()], p)
+	mem, err := proc.MemoryInfoWithContext(ctx)
+	if err != nil {
+		return pi, err
 	}
-	var travel func(int)
-	travel = func(pid int) {
-		for _, p := range pidMap[pid] {
-			cps = append(cps, Process{p})
+	if mem.RSS > uint64(^uint(0)>>1) {
+		return pi, fmt.Errorf("RSS overflows int: %d", mem.RSS)
+	}
+	pi.Rss = int(mem.RSS)
+	pi.PCpu, err = proc.CPUPercentWithContext(ctx)
+	return pi, err
+}
+
+func (p *Process) Children(recursive bool) []Process {
+	ctx, cancel := context.WithTimeout(context.Background(), sampleTimeout)
+	defer cancel()
+	return p.children(ctx, recursive)
+}
+
+func (p *Process) children(ctx context.Context, recursive bool) (children []Process) {
+	if p == nil || p.Process == nil {
+		return nil
+	}
+	processes, err := process.ProcessesWithContext(ctx)
+	if err != nil {
+		return nil
+	}
+	byParent := make(map[int][]Process)
+	for _, proc := range processes {
+		if ctx.Err() != nil {
+			break
+		}
+		ppid, err := proc.PpidWithContext(ctx)
+		if err != nil {
+			continue
+		}
+		child := Process{identity{pid: int(proc.Pid), ppid: int(ppid)}}
+		byParent[int(ppid)] = append(byParent[int(ppid)], child)
+	}
+	seen := map[int]bool{p.Pid(): true}
+	var visit func(int)
+	visit = func(pid int) {
+		for _, child := range byParent[pid] {
+			if ctx.Err() != nil {
+				return
+			}
+			if seen[child.Pid()] {
+				continue
+			}
+			seen[child.Pid()] = true
+			if proc, err := process.NewProcessWithContext(ctx, int32(child.Pid())); err == nil {
+				name, _ := proc.NameWithContext(ctx)
+				child.Process = identity{child.Pid(), child.PPid(), name}
+			}
+			children = append(children, child)
 			if recursive {
-				travel(p.Pid())
+				visit(child.Pid())
 			}
 		}
 	}
-	travel(p.Pid())
-	return
+	visit(p.Pid())
+	return children
 }
 
-//Sum everything
+// ChildrenProcInfo shares one deadline across enumeration and all children.
+// Missing, exited, or inaccessible children are skipped.
 func (p *Process) ChildrenProcInfo(recursive bool) (pi ProcInfo) {
-	cps := p.Children(recursive)
-	for _, cp := range cps {
-		info, er := cp.ProcInfo()
-		if er != nil {
+	if p == nil || p.Process == nil {
+		return pi
+	}
+	pi.Pid = p.Pid()
+	ctx, cancel := context.WithTimeout(context.Background(), sampleTimeout)
+	defer cancel()
+	for _, child := range p.children(ctx, recursive) {
+		if ctx.Err() != nil {
+			break
+		}
+		info, err := child.procInfo(ctx)
+		if err != nil {
 			continue
 		}
 		pi.Add(info)
-		pi.Pids = append(pi.Pids, cp.Pid())
+		pi.Pids = append(pi.Pids, child.Pid())
 	}
-	pi.Pid = p.Pid()
-	return
+	return pi
 }

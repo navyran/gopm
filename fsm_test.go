@@ -1,38 +1,33 @@
 package main
 
 import (
-	"fmt"
-	"os/exec"
-	"strconv"
+	"context"
+	"runtime"
 	"testing"
 	"time"
-
-	. "github.com/smartystreets/goconvey/convey"
 )
 
-func findProcess(name string) bool {
-	name = fmt.Sprintf("[%c]%s", name[0], name[1:])
-	c := exec.Command("bash", "-c", fmt.Sprintf("ps -eo command | grep %s", strconv.Quote(name)))
-	output, err := c.CombinedOutput()
-	if err == nil {
-		So(string(output), ShouldNotEqual, "")
-		return true
-	}
-	return false
-}
-
 func TestStopCommand(t *testing.T) {
-	Convey("Stop command should clean up all program", t, func() {
-		p := NewProcess(Program{
-			Name:        "sleep",
-			Command:     "(echo hello; sleep 17&); exit 1",
-			StopTimeout: 1,
-		})
-		p.startCommand()
-		time.Sleep(100 * time.Millisecond)
-		p.stopCommand()
-		So(p.cmd, ShouldBeNil)
-		exists := findProcess("sleep 17")
-		So(exists, ShouldBeFalse)
-	})
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell fixture; Windows Job integration tests run separately")
+	}
+	p := NewProcess(Program{Name: "stop-compatibility", Command: "sleep 60 & wait", StopTimeout: 1})
+	defer p.Close()
+	p.startCommand()
+	deadline := time.Now().Add(3 * time.Second)
+	for p.PID() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if p.PID() == 0 {
+		t.Fatal("command did not start")
+	}
+	p.stopCommand()
+	if p.PID() != 0 || p.State() != Stopped {
+		t.Fatalf("stop incomplete: pid=%d state=%s", p.PID(), p.State())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := p.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
 }

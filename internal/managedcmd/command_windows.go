@@ -1,0 +1,110 @@
+//go:build windows
+
+package managedcmd
+
+import (
+	"errors"
+	"fmt"
+	"os/exec"
+	"syscall"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+type platformState struct{ job windows.Handle }
+
+func newCommand(s string, h OwnershipHooks) *Command {
+	cmd := exec.Command("cmd.exe")
+	// cmd.exe parses its own command line, not CommandLineToArgvW quoting.
+	cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: `cmd.exe /S /C "` + s + `"`}
+	return &Command{Cmd: cmd, Hooks: h}
+}
+func (c *Command) start() error {
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		return err
+	}
+	c.platform.job = job
+	info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
+	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	if _, err = windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
+		windows.CloseHandle(job)
+		return err
+	}
+	if c.SysProcAttr == nil {
+		c.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	c.SysProcAttr.CreationFlags |= windows.CREATE_SUSPENDED | windows.CREATE_NEW_PROCESS_GROUP
+	if err = c.Cmd.Start(); err != nil {
+		windows.CloseHandle(job)
+		return err
+	}
+	process, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE|windows.PROCESS_SUSPEND_RESUME|windows.PROCESS_QUERY_INFORMATION, false, uint32(c.Process.Pid))
+	if err != nil {
+		c.Process.Kill()
+		c.Cmd.Wait()
+		windows.CloseHandle(job)
+		return err
+	}
+	defer windows.CloseHandle(process)
+	abort := func(e error) error {
+		windows.TerminateProcess(process, 1)
+		c.Cmd.Wait()
+		if c.owner.PID != 0 {
+			if empty, _ := c.empty(); empty {
+				c.release()
+			}
+		}
+		c.closePlatform()
+		c.owner = Ownership{}
+		return e
+	}
+	if err = windows.AssignProcessToJobObject(job, process); err != nil {
+		return abort(err)
+	}
+	c.owner = Ownership{PID: c.Process.Pid, JobHandle: uintptr(job)}
+	if c.Hooks.Register != nil {
+		if err = c.Hooks.Register(c.owner); err != nil {
+			return abort(err)
+		}
+	}
+	// exec.Cmd closes the primary thread handle. NtResumeProcess resumes the
+	// still-suspended process only after Job assignment and guardian registration.
+	status, _, _ := windows.NewLazySystemDLL("ntdll.dll").NewProc("NtResumeProcess").Call(uintptr(process))
+	if status != 0 {
+		return abort(fmt.Errorf("managedcmd: resume failed: NTSTATUS %#x", status))
+	}
+	return nil
+}
+func (c *Command) terminate(sig syscall.Signal) error {
+	if c.platform.job == 0 {
+		return nil
+	}
+	// Windows has no general SIGTERM equivalent; the grace interval gives an
+	// application-specific stop path time to act, then Stop terminates the Job.
+	if sig != syscall.SIGKILL {
+		return nil
+	}
+	return windows.TerminateJobObject(c.platform.job, 1)
+}
+func (c *Command) empty() (bool, error) {
+	if c.platform.job == 0 {
+		return true, nil
+	}
+	var info struct {
+		TotalUserTime, TotalKernelTime, ThisPeriodTotalUserTime, ThisPeriodTotalKernelTime int64
+		TotalPageFaultCount, TotalProcesses, ActiveProcesses, TotalTerminatedProcesses     uint32
+	}
+	err := windows.QueryInformationJobObject(c.platform.job, windows.JobObjectBasicAccountingInformation, uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)), nil)
+	return info.ActiveProcesses == 0, err
+}
+func (c *Command) closePlatform() {
+	if c.platform.job != 0 {
+		windows.CloseHandle(c.platform.job)
+		c.platform.job = 0
+	}
+}
+func (c *Command) SetUser(string) error {
+	return errors.New("managedcmd: user switching is unsupported on Windows")
+}

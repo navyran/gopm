@@ -60,15 +60,13 @@ is_supported_platform() {
     linux/amd64) found=0 ;;
 
     darwin/amd64) found=0 ;;
+    darwin/arm64) found=0 ;;
+    linux/arm64) found=0 ;;
 
     windows/amd64) found=0 ;;
 
     linux/armv6) found=0 ;;
     linux/armv7) found=0 ;;
-    darwin/armv6) found=0 ;;
-    darwin/armv7) found=0 ;;
-    windows/armv6) found=0 ;;
-    windows/armv7) found=0 ;;
   esac
   case "$platform" in
     darwin/arm) found=1 ;;
@@ -127,7 +125,7 @@ uname_arch() {
     x86) arch="386" ;;
     i686) arch="386" ;;
     i386) arch="386" ;;
-    aarch64) arch="arm64" ;;
+    aarch64 | arm64) arch="arm64" ;;
     armv5*) arch="armv5" ;;
     armv6*) arch="armv6" ;;
     armv7*) arch="armv7" ;;
@@ -245,8 +243,8 @@ hash_sha256() {
     hash=$(shasum -a 256 "$TARGET" 2>/dev/null) || return 1
     echo "$hash" | cut -d ' ' -f 1
   elif is_command openssl; then
-    hash=$(openssl -dst openssl dgst -sha256 "$TARGET") || return 1
-    echo "$hash" | cut -d ' ' -f a
+    hash=$(openssl dgst -sha256 "$TARGET") || return 1
+    echo "$hash" | awk '{print $NF}'
   else
     echo "hash_sha256: unable to find command to compute sha-256 hash"
     return 1
@@ -260,7 +258,7 @@ hash_sha256_verify() {
     return 1
   fi
   BASENAME=${TARGET##*/}
-  want=$(grep "${BASENAME}" "${checksums}" 2>/dev/null | tr '\t' ' ' | cut -d ' ' -f 1)
+  want=$(awk -v name="$BASENAME" '$2 == name {print $1}' "$checksums")
   if [ -z "$want" ]; then
     echo "hash_sha256_verify: unable to find checksum for '${TARGET}' in '${checksums}'"
     return 1
@@ -306,9 +304,9 @@ echo "$PREFIX: found version ${VERSION} for ${OS}/${ARCH}"
 
 NAME=${BINARY}_${VERSION#v}_${OS}_${ARCH}
 TARBALL=${NAME}.${FORMAT}
-TARBALL_URL=${GITHUB_DOWNLOAD}/${VERSION}/${TARBALL}
+TARBALL_URL=${GITHUB_DOWNLOAD}/v${VERSION}/${TARBALL}
 CHECKSUM=${BINARY}_checksums.txt
-CHECKSUM_URL=${GITHUB_DOWNLOAD}/${VERSION}/${CHECKSUM}
+CHECKSUM_URL=${GITHUB_DOWNLOAD}/v${VERSION}/${CHECKSUM}
 
 # Adjust binary name if windows
 if [ "$OS" = "windows" ]; then

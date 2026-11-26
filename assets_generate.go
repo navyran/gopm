@@ -1,23 +1,7 @@
-// +build ignore
+//go:build ignore
 
+// Resources are embedded by assets_dev.go. Kept so legacy generation commands
+// remain harmless; no generated source or third-party generator is required.
 package main
 
-import (
-	"log"
-	"net/http"
-
-	"github.com/shurcooL/vfsgen"
-)
-
-func main() {
-	var fs http.FileSystem = http.Dir("res")
-
-	err := vfsgen.Generate(fs, vfsgen.Options{
-		PackageName:  "main",
-		BuildTags:    "vfs",
-		VariableName: "Assets",
-	})
-	if err != nil {
-		log.Fatalln(err)
-	}
-}
+func main() {}

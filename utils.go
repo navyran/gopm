@@ -4,49 +4,30 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"runtime"
+
 	"strings"
 	"time"
-
-	"github.com/qiniu/log"
 )
 
 var ErrGoTimeout = errors.New("GoTimeoutFunc")
 
+// GoFunc 的缓冲结果允许调用者超时离开；任务本身需要自行接受取消。
 func GoFunc(f func() error) chan error {
-	ch := make(chan error)
-	go func() {
-		ch <- f()
-	}()
+	ch := make(chan error, 1)
+	go func() { ch <- f(); close(ch) }()
 	return ch
 }
-
 func GoTimeoutFunc(timeout time.Duration, f func() error) chan error {
-	ch := make(chan error)
-	go func() {
-		var err error
-		select {
-		case err = <-GoFunc(f):
-			ch <- err
-		case <-time.After(timeout):
-			log.Debugf("timeout: %v", f)
-			ch <- ErrGoTimeout
-		}
-	}()
-	return ch
+	return GoFunc(func() error { return GoTimeout(f, timeout) })
 }
-
-func GoTimeout(f func() error, timeout time.Duration) (err error) {
-	done := make(chan bool)
-	go func() {
-		err = f()
-		done <- true
-	}()
+func GoTimeout(f func() error, timeout time.Duration) error {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
-	case <-time.After(timeout):
+	case err := <-GoFunc(f):
+		return err
+	case <-timer.C:
 		return ErrGoTimeout
-	case <-done:
-		return
 	}
 }
 
@@ -55,16 +36,7 @@ func IsDir(dir string) bool {
 	return err == nil && fi.IsDir()
 }
 
-func UserHomeDir() string {
-	if runtime.GOOS == "windows" {
-		home := os.Getenv("HOMEDRIVE") + os.Getenv("HOMEPATH")
-		if home == "" {
-			home = os.Getenv("USERPROFILE")
-		}
-		return home
-	}
-	return os.Getenv("HOME")
-}
+func UserHomeDir() string { home, _ := os.UserHomeDir(); return home }
 
 // askForConfirmation uses Scanln to parse user input. A user must type in "yes" or "no" and
 // then press enter. It has fuzzy matching, so "y", "Y", "yes", "YES", and "Yes" all count as

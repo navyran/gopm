@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -39,14 +38,15 @@ func Notify(p Params) error {
 	vals.Set("message", p.Message)
 	vals.Set("title", p.Title)
 
-	log.Println(vals.Encode())
-	webClient := &http.Client{Timeout: 30 * time.Second}
+	webClient := &http.Client{Timeout: 10 * time.Second}
 	resp, err := webClient.PostForm(API, vals)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-	log.Println("posted")
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("pushover: HTTP status %d", resp.StatusCode)
+	}
 
 	var r apiResponse
 	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {

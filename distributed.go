@@ -1,11 +1,12 @@
 /*
-   分布式实现
-   话外：作者的整体代码结构对于我的分布式修改太合适了
+分布式实现
+话外：作者的整体代码结构对于我的分布式修改太合适了
 */
 package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io/ioutil"
 	"net/http"
@@ -18,7 +19,7 @@ import (
 	"github.com/bluele/gcache"
 	"github.com/gorilla/mux"
 	"github.com/gorilla/websocket"
-	"github.com/qiniu/log"
+	"github.com/navyran/gopm/internal/log"
 )
 
 type Cluster struct {
@@ -30,19 +31,19 @@ type Cluster struct {
 func (cluster *Cluster) join() {
 	data := url.Values{"slave": []string{cfg.Server.Addr}}
 	request, err := http.NewRequest(http.MethodPost, "http://"+cfg.Server.Master+"/distributed/join", strings.NewReader(data.Encode()))
-	request.Header.Add("Content-Type", "application/x-www-form-urlencoded")
-	request.Header.Add("Content-Length", strconv.Itoa(len(data.Encode())))
-
 	if err != nil {
 		log.Errorf("join cluster %s : %s", cfg.Server.Master, err)
 		return
 	}
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	request.Header.Set("Content-Length", strconv.Itoa(len(data.Encode())))
 	cluster.auth(request)
 	resp, err := cluster.client.Do(request)
 	if err != nil {
 		log.Errorf("join cluster %s : %s", cfg.Server.Master, err)
 		return
 	}
+	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusOK {
 		log.Debugf("join to master %s", cfg.Server.Master)
 	} else {
@@ -101,31 +102,25 @@ func (cluster *Cluster) cmdJoinCluster(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
-//获取分布式系统下所有的内容
+// 获取分布式系统下所有的内容
 func (cluster *Cluster) cmdQueryDistributedPrograms(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	slaves := []string{}
-	for _, v := range cluster.slaves.GetALL() {
+	for _, v := range cluster.slaves.GetALL(true) {
 		if slave, ok := v.(string); ok {
 			slaves = append(slaves, slave)
 		}
 	}
 	sort.Strings(slaves)
-	jsonOut := "{"
-	idx := 0
+	result := make(map[string]json.RawMessage)
 	for _, slave := range slaves {
-		reqUrl := fmt.Sprintf("http://%s/api/programs", slave)
-		if body, err := cluster.requestSlave(reqUrl, http.MethodGet, nil); err == nil {
-			jsonOut += fmt.Sprintf("\"%s\":%s", slave, body)
+		reqURL := fmt.Sprintf("http://%s/api/programs", slave)
+		if body, err := cluster.requestSlave(reqURL, http.MethodGet, nil); err == nil && json.Valid(body) {
+			result[slave] = json.RawMessage(body)
 		}
-		if idx < cluster.slaves.Len()-1 {
-			jsonOut += ","
-		}
-		idx += 1
 	}
-	jsonOut += "}"
-	w.Write([]byte(jsonOut))
+	json.NewEncoder(w).Encode(result)
 }
 
 func (cluster *Cluster) cmdSetting(w http.ResponseWriter, r *http.Request) {
@@ -172,7 +167,12 @@ func (cluster *Cluster) cmdWebSocketProxy(w http.ResponseWriter, r *http.Request
 			log.Error("write err:", err)
 			return
 		}
+		sock.SetWriteDeadline(time.Now().Add(3 * time.Second))
 		_, err = w.Write(data)
+		closeErr := w.Close()
+		if err == nil {
+			err = closeErr
+		}
 		if err != nil {
 			log.Error("read:", err)
 			return
@@ -186,17 +186,19 @@ func (cluster *Cluster) slaveHttpProxy(w http.ResponseWriter, r *http.Request) {
 	requestUrl := fmt.Sprintf("http://%s%s", slave, slaveUri)
 	log.Infof("proxy :%s %s", r.Method, requestUrl)
 
-	request, err := http.NewRequest(r.Method, requestUrl, r.Body)
+	request, err := http.NewRequestWithContext(r.Context(), r.Method, requestUrl, r.Body)
+	if err != nil {
+		http.Error(w, "invalid upstream request", 502)
+		return
+	}
 	for k, v := range r.Header {
 		request.Header.Set(k, strings.Join(v, ","))
-	}
-	if err != nil {
-		log.Error(err)
 	}
 	cluster.auth(request)
 	resp, err := cluster.client.Do(request)
 	if err != nil {
-		log.Error(err)
+		http.Error(w, "upstream unavailable", 502)
+		return
 	}
 	defer resp.Body.Close()
 
@@ -245,5 +247,5 @@ func newDistributed(suv *Supervisor, hdlr http.Handler) error {
 
 var cluster = Cluster{
 	slaves: gcache.New(1000).LRU().Expiration(time.Second * 3).Build(),
-	client: new(http.Client),
+	client: &http.Client{Timeout: 10 * time.Second},
 }
