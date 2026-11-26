@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -29,7 +30,8 @@ func TestStoreAtomicSaveReplacementAndFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0600 {
+	// Windows permission bits do not represent POSIX owner/group access modes.
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
 		t.Fatalf("configuration permissions: %o", info.Mode().Perm())
 	}
 	// A nonempty directory forces rename failure even when running as root.
