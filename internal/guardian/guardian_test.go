@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +15,10 @@ import (
 	"time"
 )
 
+var registerOwnedFixture = func(owner Ownership) error {
+	return Request("/register", owner, "")
+}
+
 func TestMain(m *testing.M) {
 	if os.Getenv("GOPM_TEST_OWNED") == "1" {
 		for {
@@ -21,6 +26,14 @@ func TestMain(m *testing.M) {
 		}
 	}
 	if Enabled() {
+		mode := os.Getenv("GOPM_TEST_MODE")
+		if dir := os.Getenv("GOPM_TEST_GENERATION_DIR"); dir != "" {
+			marker := filepath.Join(dir, fmt.Sprintf("worker-%d", Generation()))
+			if err := os.WriteFile(marker, nil, 0600); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(79)
+			}
+		}
 		want := "0"
 		if Generation() > 1 {
 			want = "1"
@@ -32,7 +45,7 @@ func TestMain(m *testing.M) {
 			os.Exit(78)
 		}
 		stop, e := StartWorker(func(context.Context) error {
-			if os.Getenv("GOPM_TEST_MODE") == "health" && Generation() == 1 {
+			if mode == "health" && Generation() == 1 {
 				return errors.New("stalled control path")
 			}
 			return nil
@@ -41,7 +54,7 @@ func TestMain(m *testing.M) {
 			os.Exit(71)
 		}
 		defer stop()
-		if Generation() == 1 && os.Getenv("GOPM_TEST_MODE") == "owned" {
+		if Generation() == 1 && (mode == "owned" || mode == "cleanup-failure") {
 			exe, _ := os.Executable()
 			c := exec.Command(exe)
 			c.Env = append(os.Environ(), "GOPM_TEST_OWNED=1")
@@ -49,7 +62,7 @@ func TestMain(m *testing.M) {
 			if err != nil {
 				os.Exit(74)
 			}
-			if err = Request("/register", owner, ""); err != nil {
+			if err = registerOwnedFixture(owner); err != nil {
 				killOwner(owner)
 				c.Wait()
 				os.Exit(75)
@@ -61,10 +74,10 @@ func TestMain(m *testing.M) {
 			}
 		}
 		time.Sleep(100 * time.Millisecond)
-		if Generation() == 1 && os.Getenv("GOPM_TEST_MODE") != "health" {
+		if Generation() == 1 && mode != "health" {
 			e = Request("/restart", Ownership{}, "test-operation")
 		} else if Generation() > 1 {
-			if os.Getenv("GOPM_TEST_MODE") != "health" && OperationID() != "test-operation" {
+			if mode != "health" && OperationID() != "test-operation" {
 				os.Exit(72)
 			}
 			e = Request("/shutdown", Ownership{}, "")
