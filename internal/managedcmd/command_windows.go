@@ -13,7 +13,10 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-type platformState struct{ job windows.Handle }
+type platformState struct {
+	job       windows.Handle
+	assignJob func(job, process windows.Handle) error
+}
 
 func newCommand(s string, h OwnershipHooks) *Command {
 	cmd := exec.Command("cmd.exe")
@@ -65,7 +68,11 @@ func (c *Command) start() error {
 		c.owner = Ownership{}
 		return e
 	}
-	if err = windows.AssignProcessToJobObject(job, process); err != nil {
+	assignJob := c.platform.assignJob
+	if assignJob == nil {
+		assignJob = windows.AssignProcessToJobObject
+	}
+	if err = assignJob(job, process); err != nil {
 		return abort(err)
 	}
 	c.owner = Ownership{PID: c.Process.Pid, JobHandle: uintptr(job)}
