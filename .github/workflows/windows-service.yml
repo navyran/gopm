@@ -1,0 +1,176 @@
+name: Windows service smoke test
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  service:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+      - name: Install, cycle, and remove an isolated WinSW service
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $serviceId = 'gopmci' + [Guid]::NewGuid().ToString('N')
+          $root = Join-Path $env:RUNNER_TEMP $serviceId
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $wrapper = Join-Path $root "$serviceId.exe"
+          Invoke-WebRequest 'https://github.com/winsw/winsw/releases/download/v2.12.0/WinSW-x64.exe' -OutFile $wrapper -TimeoutSec 60
+          $expectedHash = '05b82d46ad331cc16bdc00de5c6332c1ef818df8ceefcd49c726553209b3a0da'
+          if ((Get-FileHash $wrapper -Algorithm SHA256).Hash -ne $expectedHash) {
+            throw 'Unexpected WinSW x64 SHA-256'
+          }
+          $binary = Join-Path $root 'gopm.exe'
+          go version
+          go build -trimpath -o $binary .
+          if ($LASTEXITCODE -ne 0) { throw "go build exited $LASTEXITCODE" }
+
+          $portFinder = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+          $portFinder.Start()
+          $port = $portFinder.LocalEndpoint.Port
+          $portFinder.Stop()
+          $base = "http://127.0.0.1:$port"
+          $config = Join-Path $root 'config.yml'
+          $password = [Guid]::NewGuid().ToString('N')
+          $credentials = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("fixture:$password"))
+          Write-Host "::add-mask::$password"
+          Write-Host "::add-mask::$credentials"
+          $headers = @{ Authorization = "Basic $credentials" }
+          @"
+          server:
+            addr: '127.0.0.1:$port'
+            httpauth:
+              enabled: true
+              compatibility: true
+              username: fixture
+              password: '$password'
+          "@ | Set-Content -LiteralPath $config -Encoding utf8NoBOM
+          @'
+          - name: winsw-fixture
+            command: ping.exe -t 127.0.0.1 >nul
+            start_auto: true
+            stop_timeout: 1
+          '@ | Set-Content -LiteralPath (Join-Path $root 'programs.yml') -Encoding utf8NoBOM
+
+          # The test service uses a test-only stop program to request an authenticated drain.
+          $stopScript = Join-Path $root 'stop-gopm.ps1'
+          $shutdownMarker = Join-Path $root 'shutdown-ack.txt'
+          @'
+          $ErrorActionPreference = 'Stop'
+          $headers = @{ Authorization = "Basic $env:GOPM_SMOKE_AUTH" }
+          $reply = Invoke-RestMethod -Uri "$env:GOPM_SMOKE_URL/api/shutdown" -Method Post -Headers $headers -TimeoutSec 45
+          if ($null -eq $reply.status -or $reply.status -ne 0) { throw 'gopm shutdown was rejected' }
+          Add-Content -LiteralPath (Join-Path $PSScriptRoot 'shutdown-ack.txt') -Value 'accepted'
+          '@ | Set-Content -LiteralPath $stopScript -Encoding utf8NoBOM
+
+          $xmlRoot = [Security.SecurityElement]::Escape($root)
+          $xmlShell = [Security.SecurityElement]::Escape((Get-Process -Id $PID).Path)
+          @"
+          <service>
+            <id>$serviceId</id>
+            <name>$serviceId</name>
+            <executable>$xmlRoot\gopm.exe</executable>
+            <startarguments>--conf &quot;$xmlRoot\config.yml&quot; start-server -f</startarguments>
+            <stopexecutable>$xmlShell</stopexecutable>
+            <stoparguments>-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File &quot;$xmlRoot\stop-gopm.ps1&quot;</stoparguments>
+            <workingdirectory>$xmlRoot</workingdirectory>
+            <logpath>$xmlRoot</logpath>
+            <env name="GOPM_HOME_DIR" value="$xmlRoot"/>
+            <env name="GOPM_SMOKE_URL" value="$base"/>
+            <env name="GOPM_SMOKE_AUTH" value="$credentials"/>
+            <startmode>Manual</startmode>
+          </service>
+          "@ | Set-Content -LiteralPath (Join-Path $root "$serviceId.xml") -Encoding utf8NoBOM
+
+          try {
+            & $wrapper install
+            if ($LASTEXITCODE -ne 0) { throw "WinSW install exited $LASTEXITCODE" }
+            $account = (Get-CimInstance Win32_Service -Filter "Name = '$serviceId'").StartName
+            Write-Host "WinSW v2.12.0 test service account: $account"
+            for ($cycle = 1; $cycle -le 3; $cycle++) {
+              Start-Service -Name $serviceId
+              $service = Get-Service -Name $serviceId
+              $service.WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+              $deadline = [DateTime]::UtcNow.AddSeconds(45)
+              $workerProcess = $null
+              $appProcess = $null
+              $pingProcess = $null
+              do {
+                try {
+                  $diagnostics = Invoke-RestMethod -Uri "$base/api/diagnostics" -Headers $headers -TimeoutSec 4
+                  $app = $diagnostics.programs | Where-Object name -eq 'winsw-fixture'
+                  if ($diagnostics.workerPID -gt 0 -and $app.pid -gt 0 -and $app.state -eq 'running') {
+                    $workerProcess = Get-Process -Id $diagnostics.workerPID
+                    $appProcess = Get-Process -Id $app.pid
+                    $pingInfo = Get-CimInstance Win32_Process -Filter "ParentProcessId = $($appProcess.Id) AND Name = 'ping.exe'"
+                    if ($pingInfo) { $pingProcess = Get-Process -Id $pingInfo.ProcessId }
+                  }
+                } catch {
+                  $workerProcess = $null
+                  $appProcess = $null
+                  $pingProcess = $null
+                }
+                if ($workerProcess -and $appProcess -and $pingProcess) { break }
+                Start-Sleep -Milliseconds 250
+              } while ([DateTime]::UtcNow -lt $deadline)
+              if (!$workerProcess -or !$appProcess -or !$pingProcess) { throw "Cycle $cycle did not reach worker and application readiness" }
+
+              $workerInfo = Get-CimInstance Win32_Process -Filter "ProcessId = $($workerProcess.Id)"
+              $guardian = Get-Process -Id $workerInfo.ParentProcessId
+              $guardianInfo = Get-CimInstance Win32_Process -Filter "ProcessId = $($guardian.Id)"
+              $serviceInfo = Get-CimInstance Win32_Service -Filter "Name = '$serviceId'"
+              if ($guardian.Path -ne $binary -or $workerProcess.Path -ne $binary -or
+                  $guardianInfo.ParentProcessId -ne $serviceInfo.ProcessId) {
+                throw 'gopm process identity did not match the fixture service'
+              }
+              $instances = @($guardian, $workerProcess, $appProcess, $pingProcess) | ForEach-Object {
+                [pscustomobject]@{ Pid = $_.Id; Started = $_.StartTime }
+              }
+              $stop = [Diagnostics.Stopwatch]::StartNew()
+              Stop-Service -Name $serviceId -NoWait
+              $remainingTime = [TimeSpan]::FromSeconds(90) - $stop.Elapsed
+              if ($remainingTime -le [TimeSpan]::Zero) { throw "Cycle $cycle exceeded the stop deadline" }
+              $service.WaitForStatus('Stopped', $remainingTime)
+              if ($stop.Elapsed.TotalSeconds -gt 90) { throw "Cycle $cycle exceeded the stop deadline" }
+              $acknowledgments = @(Get-Content -LiteralPath $shutdownMarker)
+              if ($acknowledgments.Count -ne $cycle -or $acknowledgments[-1] -ne 'accepted') {
+                throw "Cycle $cycle lacked a new gopm shutdown acknowledgment"
+              }
+              foreach ($instance in $instances) {
+                $remaining = Get-Process -Id $instance.Pid -ErrorAction SilentlyContinue
+                if ($remaining -and $remaining.StartTime -eq $instance.Started) {
+                  throw "Cycle $cycle retained process $($instance.Pid)"
+                }
+              }
+              $ledger = Get-Content -LiteralPath "$config.guardian.json" -Raw | ConvertFrom-Json
+              if ($ledger.dirty -isnot [bool] -or $ledger.dirty -or $ledger.owners) {
+                throw "Cycle $cycle left a dirty guardian ledger or retained owners"
+              }
+              Write-Host "Cycle $cycle passed. Stop seconds: $($stop.Elapsed.TotalSeconds.ToString('F3'))."
+            }
+          } finally {
+            $service = Get-Service -Name $serviceId -ErrorAction SilentlyContinue
+            if ($service) {
+              try {
+                if ($service.Status -ne 'Stopped') {
+                  if ($service.Status -ne 'StopPending') { Stop-Service -Name $serviceId -NoWait }
+                  $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15))
+                }
+              } finally {
+                & $wrapper uninstall
+                if ($LASTEXITCODE -ne 0) { throw "WinSW uninstall exited $LASTEXITCODE" }
+              }
+            }
+          }
+          if (Get-Service -Name $serviceId -ErrorAction SilentlyContinue) {
+            throw 'Fixture service is still registered'
+          }
+          Write-Host 'Fixture service removed from SCM.'
