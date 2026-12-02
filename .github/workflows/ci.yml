@@ -2,6 +2,12 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
+    inputs:
+      diagnose_macos_arm64:
+        description: Run the full macOS arm64 race suite with per-test timings
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -23,9 +29,25 @@ jobs:
       - run: go mod download
       - run: go mod verify
       - run: go vet ./...
-      - run: go test -timeout 120s ./...
-      # macOS runs the process stress tests and the guardian warm-up in the same package.
-      - run: go test -race -timeout ${{ runner.os == 'macOS' && '240s' || '180s' }} ./...
+      - if: runner.os != 'macOS'
+        run: go test -timeout 120s ./...
+      - if: runner.os != 'macOS'
+        run: go test -race -timeout 180s ./...
+      - name: Test macOS in separate invocations
+        if: runner.os == 'macOS' && (runner.arch != 'ARM64' || !inputs.diagnose_macos_arm64)
+        shell: bash
+        run: |
+          set -x
+          test_macos() {
+            go test -count=1 "$@" -skip '^Test(ControlPasswordPolicyPaths|ControlThousandStartStop)$' ./...
+            go test -count=1 "$@" -run '^TestControlPasswordPolicyPaths$' .
+            go test -count=1 "$@" -run '^TestControlThousandStartStop$' .
+          }
+          test_macos -timeout 120s
+          test_macos -race -timeout 240s
+      - name: Diagnose the full arm64 race suite
+        if: runner.os == 'macOS' && runner.arch == 'ARM64' && inputs.diagnose_macos_arm64
+        run: go test -race -count=1 -timeout 240s -v ./...
   build:
     runs-on: ubuntu-latest
     strategy:
