@@ -41,19 +41,34 @@ func TestWindowsJobContainsDescendantsAndClosesEmpty(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer windows.CloseHandle(duplicate)
-	time.Sleep(100 * time.Millisecond)
+	defer func() {
+		if err := c.Stop(0); err != nil {
+			t.Errorf("clean up Job: %v", err)
+		}
+	}()
+	activeProcesses := func() uint32 {
+		var info struct {
+			Times                                                                          [4]int64
+			TotalPageFaultCount, TotalProcesses, ActiveProcesses, TotalTerminatedProcesses uint32
+		}
+		if err := windows.QueryInformationJobObject(duplicate, windows.JobObjectBasicAccountingInformation, uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)), nil); err != nil {
+			t.Fatal(err)
+		}
+		return info.ActiveProcesses
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	// The shell starts a background command as well as a foreground ping.
+	for count := activeProcesses(); count < 3; count = activeProcesses() {
+		if time.Now().After(deadline) {
+			t.Fatalf("Job contains %d processes before stop, want at least 3", count)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	if err := c.Stop(20 * time.Millisecond); err != nil {
 		t.Fatal(err)
 	}
-	var info struct {
-		Times                                                                          [4]int64
-		TotalPageFaultCount, TotalProcesses, ActiveProcesses, TotalTerminatedProcesses uint32
-	}
-	if err := windows.QueryInformationJobObject(duplicate, windows.JobObjectBasicAccountingInformation, uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)), nil); err != nil {
-		t.Fatal(err)
-	}
-	if info.ActiveProcesses != 0 {
-		t.Fatalf("Job still contains %d processes", info.ActiveProcesses)
+	if count := activeProcesses(); count != 0 {
+		t.Fatalf("Job still contains %d processes", count)
 	}
 	if err := c.Wait(); err == nil {
 		t.Fatal("expected terminated shell exit status")

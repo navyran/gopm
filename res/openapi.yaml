@@ -1,0 +1,2131 @@
+openapi: 3.1.0
+info:
+  title: gopm Management API
+  version: '1.0.0'
+  description: |
+    Manage registered applications and instance settings on a gopm worker.
+    Where local access is listed, an unprotected instance accepts direct loopback
+    requests with a loopback Host and no forwarding headers. Once protection is
+    enabled, use an administrator session or an active Bearer API Key where allowed.
+    An Authorization header takes precedence over the session cookie. API Keys
+    require the documented scopes and application assignments. The reserved `*`
+    assignment grants access to all apps for the key's app-scoped permissions.
+
+    Requests with an Origin must pass the same-host origin check. Cross-site
+    browser requests are rejected. Session-authenticated writes require the
+    `X-CSRF-Token` from `GET /api/v1/auth/status`. Recent authentication means within
+    ten minutes of login or reauthentication. Audited writes return `X-Request-ID`.
+    Middleware errors are plain text. Application, config, and node handlers also
+    return JSON errors where indicated.
+servers:
+  - url: /
+security:
+  - sessionCookie: []
+  - {}
+tags:
+  - name: Documentation
+  - name: Authentication
+  - name: API Keys
+  - name: Audit
+  - name: Applications
+  - name: Application Configuration
+  - name: Settings
+  - name: Configuration Transfer
+  - name: Jobs
+  - name: Nodes
+  - name: Instance Lifecycle
+  - name: Webhooks
+paths:
+  /api/v1/openapi:
+    get:
+      tags: [Documentation]
+      operationId: getOpenAPI
+      summary: Download this OpenAPI description
+      description: Available to direct loopback callers in local mode, administrator sessions, and active Bearer API Keys without a scope requirement.
+      security: [{sessionCookie: []}, {bearerKey: []}, {legacyBasic: []}, {}]
+      parameters:
+        - $ref: '#/components/parameters/DocumentRange'
+      responses:
+        '200':
+          description: OpenAPI 3.1 document
+          content:
+            application/yaml:
+              schema: {type: string}
+        '206':
+          description: Requested byte ranges of the OpenAPI document
+          content:
+            application/yaml:
+              schema: {type: string}
+            multipart/byteranges: {}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/TextForbidden'}
+        '416':
+          description: Invalid or unsatisfiable byte range
+          content:
+            text/plain:
+              schema: {type: string}
+    head:
+      tags: [Documentation]
+      operationId: headOpenAPI
+      summary: Check for the OpenAPI document
+      description: Uses the same access rules as GET and returns headers without a body.
+      security: [{sessionCookie: []}, {bearerKey: []}, {legacyBasic: []}, {}]
+      parameters:
+        - $ref: '#/components/parameters/DocumentRange'
+      responses:
+        '200': {description: OpenAPI document available}
+        '206': {description: Requested byte ranges are available}
+        '401': {description: Authentication required}
+        '403': {description: Request origin rejected}
+        '416': {description: Invalid or unsatisfiable byte range}
+  /api/v1/auth/status:
+    get:
+      tags: [Authentication]
+      operationId: getAuthenticationStatus
+      summary: Read protection and browser session status
+      description: Anonymous callers may read this endpoint. A Bearer Key or legacy Basic credential does not set authenticated to true here.
+      security: [{sessionCookie: []}, {}]
+      responses:
+        '200':
+          description: Protection and session status
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AuthStatus'}
+        '403': {$ref: '#/components/responses/TextForbidden'}
+  /api/v1/auth/setup:
+    post:
+      tags: [Authentication]
+      operationId: setupAdministrator
+      summary: Configure the first administrator from loopback
+      description: Requires local access. Enables protection and closes existing anonymous local streams. If the account was saved but session issuance failed, sign in with the new credentials.
+      security: [{}]
+      requestBody:
+        $ref: '#/components/requestBodies/SetupCredentials'
+      responses:
+        '204': {$ref: '#/components/responses/SessionIssued'}
+        '400': {$ref: '#/components/responses/TextBadRequest'}
+        '403': {$ref: '#/components/responses/TextForbidden'}
+        '409': {description: Administrator already configured, content: {text/plain: {schema: {type: string}}}}
+        '415': {$ref: '#/components/responses/JSONRequired'}
+        '500': {$ref: '#/components/responses/TextInternalError'}
+        '503': {$ref: '#/components/responses/TextUnavailable'}
+  /api/v1/auth/login:
+    post:
+      tags: [Authentication]
+      operationId: login
+      summary: Create an administrator session
+      description: The built-in account can sign in from a direct loopback connection while its default password is active. A successful login with legacy credentials migrates the account to hashed credentials and invalidates legacy streams.
+      security: []
+      requestBody:
+        $ref: '#/components/requestBodies/LoginCredentials'
+      responses:
+        '204': {$ref: '#/components/responses/SessionIssued'}
+        '400': {$ref: '#/components/responses/TextBadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/TextForbidden'}
+        '415': {$ref: '#/components/responses/JSONRequired'}
+        '429':
+          description: Login rate limit reached
+          headers:
+            Retry-After:
+              schema: {type: integer, const: 60}
+          content:
+            text/plain:
+              schema: {type: string}
+        '500': {$ref: '#/components/responses/TextInternalError'}
+        '503': {$ref: '#/components/responses/TextUnavailable'}
+  /api/v1/auth/logout:
+    post:
+      tags: [Authentication]
+      operationId: logout
+      summary: End the current administrator session
+      description: Invalidates the session and closes its streams.
+      security: [{sessionCookie: [], csrfToken: []}]
+      responses:
+        '204':
+          description: Session ended
+          headers:
+            Set-Cookie: {$ref: '#/components/headers/SessionCookie'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/TextForbidden'}
+  /api/v1/auth/reauthenticate:
+    post:
+      tags: [Authentication]
+      operationId: reauthenticate
+      summary: Verify the current password for sensitive operations
+      description: Renews the ten-minute recent-authentication window without extending the session lifetime. Verification failure or rate limiting returns 403.
+      security: [{sessionCookie: [], csrfToken: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Reauthentication'}
+      responses:
+        '204': {description: Current session now qualifies as recently authenticated}
+        '400': {$ref: '#/components/responses/TextBadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/TextForbidden'}
+        '415': {$ref: '#/components/responses/JSONRequired'}
+  /api/v1/auth/password:
+    post:
+      tags: [Authentication]
+      operationId: changeAdministratorPassword
+      summary: Change the administrator password and optionally the username
+      description: Verifies the current password, revokes all administrator sessions and associated streams, and issues a new session. If issuing the new session fails after the change is saved, sign in with the new credentials.
+      security: [{sessionCookie: [], csrfToken: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PasswordChange'}
+      responses:
+        '204': {$ref: '#/components/responses/SessionIssued'}
+        '400': {$ref: '#/components/responses/TextBadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/TextForbidden'}
+        '415': {$ref: '#/components/responses/JSONRequired'}
+        '500': {$ref: '#/components/responses/TextInternalError'}
+        '503': {$ref: '#/components/responses/TextUnavailable'}
+  /api/v1/auth/sessions:
+    delete:
+      tags: [Authentication]
+      operationId: revokeAdministratorSessions
+      summary: Revoke all administrator sessions
+      description: Requires recent authentication. Revokes the caller's session as well and closes the associated streams.
+      security: [{sessionCookie: [], csrfToken: []}]
+      responses:
+        '204': {description: All administrator sessions revoked}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/TextForbidden'}
+  /api/v1/keys:
+    get:
+      tags: [API Keys]
+      operationId: listKeys
+      summary: List API Key metadata
+      security: [{sessionCookie: []}]
+      responses:
+        '200':
+          description: Key metadata sorted by public ID
+          content:
+            application/json:
+              schema: {type: array, items: {$ref: '#/components/schemas/Key'}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/TextForbidden'}
+    post:
+      tags: [API Keys]
+      operationId: createKey
+      summary: Create an active API Key
+      description: Requires recent authentication. Omit apps to cover all current and future applications for the selected app scopes. Omit expiresAt for a Key with no expiration. The Key is usable immediately and the raw token is returned once.
+      security: [{sessionCookie: [], csrfToken: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateKey'}
+      responses:
+        '201': {$ref: '#/components/responses/KeyIssued'}
+        '400': {$ref: '#/components/responses/TextBadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/TextForbidden'}
+        '409': {$ref: '#/components/responses/TextConflict'}
+        '415': {$ref: '#/components/responses/JSONRequired'}
+        '500': {$ref: '#/components/responses/TextInternalError'}
+  /api/v1/keys/{id}:
+    parameters:
+      - $ref: '#/components/parameters/KeyID'
+    post:
+      tags: [API Keys]
+      operationId: rotateKey
+      summary: Create an active replacement API Key
+      description: Requires recent authentication. The replacement has a new ID and token and copies the current name, scopes and apps. Supply an expiration when rotating a dated Key or omit it when rotating a Key with no expiration. The replacement is usable immediately. Switch callers, then revoke the old Key. The old Key is unaffected by rotation.
+      security: [{sessionCookie: [], csrfToken: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RotateKey'}
+      responses:
+        '201': {$ref: '#/components/responses/KeyIssued'}
+        '400': {$ref: '#/components/responses/TextBadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/TextForbidden'}
+        '404': {$ref: '#/components/responses/TextNotFound'}
+        '405': {description: POST on this resource requires the rotate action}
+        '409': {$ref: '#/components/responses/TextConflict'}
+        '415': {$ref: '#/components/responses/JSONRequired'}
+        '500': {$ref: '#/components/responses/TextInternalError'}
+    patch:
+      tags: [API Keys]
+      operationId: changeKey
+      summary: Enable, disable, revoke, or update a Key
+      description: Requires recent authentication. Update replaces all Key settings together. Supply expiresAt when updating a dated Key. For a Key with no expiration, leave it blank to keep no expiration. Each successful change disconnects that Key's existing streams. Revocation is permanent. An expired Key cannot be enabled or updated.
+      security: [{sessionCookie: [], csrfToken: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ChangeKey'}
+      responses:
+        '200': {$ref: '#/components/responses/KeyUpdated'}
+        '400': {$ref: '#/components/responses/TextBadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/TextForbidden'}
+        '404': {$ref: '#/components/responses/TextNotFound'}
+        '409': {$ref: '#/components/responses/TextConflict'}
+        '415': {$ref: '#/components/responses/JSONRequired'}
+        '500': {$ref: '#/components/responses/TextInternalError'}
+    delete:
+      tags: [API Keys]
+      operationId: revokeKey
+      summary: Permanently revoke a Key and close its streams
+      description: Requires recent authentication. The revoked record remains in the list.
+      security: [{sessionCookie: [], csrfToken: []}]
+      responses:
+        '200': {$ref: '#/components/responses/KeyUpdated'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/TextForbidden'}
+        '404': {$ref: '#/components/responses/TextNotFound'}
+        '409': {$ref: '#/components/responses/TextConflict'}
+        '500': {$ref: '#/components/responses/TextInternalError'}
+  /api/v1/audit:
+    get:
+      tags: [Audit]
+      operationId: listAuditEntries
+      summary: Read the latest management write audit entries
+      responses:
+        '200':
+          description: Up to 300 entries, oldest first
+          content:
+            application/json:
+              schema:
+                type: array
+                maxItems: 300
+                items: {$ref: '#/components/schemas/AuditEntry'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/TextForbidden'}
+        '500': {$ref: '#/components/responses/TextInternalError'}
+  /api/v1/apps:
+    get:
+      tags: [Applications]
+      operationId: listApps
+      summary: List effective applications visible to the caller
+      description: Bearer Keys require `apps:read`. Results are filtered by application assignment and capabilities by the caller's permissions and platform.
+      security: [{sessionCookie: []}, {bearerKey: []}, {legacyBasic: []}, {}]
+      responses:
+        '200': {$ref: '#/components/responses/AppList'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+    post:
+      tags: [Application Configuration]
+      operationId: createApp
+      summary: Register an application
+      description: Bearer Keys require `apps:register`; this permission is independent of application assignments. Omit `mode` to apply immediately. Use `save` to create a draft absent from the effective application list until applied.
+      security: [{sessionCookie: [], csrfToken: []}, {bearerKey: []}, {legacyBasic: []}, {}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateApp'}
+      responses:
+        '201': {$ref: '#/components/responses/AppConfiguration'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/AppSaveConflict'}
+        '413': {$ref: '#/components/responses/ConfigTooLarge'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/apps/{id}:
+    parameters:
+      - $ref: '#/components/parameters/AppID'
+    get:
+      tags: [Applications]
+      operationId: getApp
+      summary: Read application state and capabilities
+      description: Bearer Keys require `apps:read` and access to the application.
+      security: [{sessionCookie: []}, {bearerKey: []}, {legacyBasic: []}, {}]
+      responses:
+        '200': {$ref: '#/components/responses/AppStatus'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /api/v1/apps/{id}/config:
+    parameters:
+      - $ref: '#/components/parameters/AppID'
+    get:
+      tags: [Application Configuration]
+      operationId: getAppConfig
+      summary: Read saved configuration with secret status indicators
+      description: Bearer Keys require `apps:configure` and access to the application.
+      security: [{sessionCookie: []}, {bearerKey: []}, {legacyBasic: []}, {}]
+      responses:
+        '200': {$ref: '#/components/responses/AppConfiguration'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    patch:
+      tags: [Application Configuration]
+      operationId: updateAppConfig
+      summary: Save or save and apply application configuration
+      description: Bearer Keys require `apps:configure` and access to the application. The default mode is `save`. Applying can restart an active application when its runtime configuration changes.
+      security: [{sessionCookie: [], csrfToken: []}, {bearerKey: []}, {legacyBasic: []}, {}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UpdateApp'}
+      responses:
+        '200': {$ref: '#/components/responses/AppConfiguration'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/AppApplyConflict'}
+        '413': {$ref: '#/components/responses/ConfigTooLarge'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    delete:
+      tags: [Application Configuration]
+      operationId: deleteAppConfig
+      summary: Stop and remove the application registration
+      description: Bearer Keys require `apps:configure` and access to the application. Supply the saved version as a query parameter or in the JSON body. The query parameter takes precedence.
+      security: [{sessionCookie: [], csrfToken: []}, {bearerKey: []}, {legacyBasic: []}, {}]
+      parameters:
+        - $ref: '#/components/parameters/OptionalVersion'
+      requestBody:
+        description: Required when the version query parameter is absent.
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/VersionRequest'}
+      responses:
+        '204': {description: Application removed}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConfigConflict'}
+        '413': {$ref: '#/components/responses/ConfigTooLarge'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/apps/{id}/config/apply:
+    parameters:
+      - $ref: '#/components/parameters/AppID'
+    post:
+      tags: [Application Configuration]
+      operationId: applyAppConfig
+      summary: Apply the latest saved configuration
+      description: Bearer Keys require `apps:configure` and access to the application.
+      security: [{sessionCookie: [], csrfToken: []}, {bearerKey: []}, {legacyBasic: []}, {}]
+      requestBody: {$ref: '#/components/requestBodies/Version'}
+      responses:
+        '200': {$ref: '#/components/responses/AppConfiguration'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/AppApplyConflict'}
+        '413': {$ref: '#/components/responses/ConfigTooLarge'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/apps/{id}/config/history:
+    parameters:
+      - $ref: '#/components/parameters/AppID'
+    get:
+      tags: [Application Configuration]
+      operationId: getAppConfigHistory
+      summary: Read redacted application configuration history
+      description: Bearer Keys require `apps:configure` and access to the application. History can remain available after the app is removed.
+      security: [{sessionCookie: []}, {bearerKey: []}, {legacyBasic: []}, {}]
+      responses:
+        '200':
+          description: Latest revision first
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AppConfigHistory'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /api/v1/apps/{id}/config/rollback:
+    parameters:
+      - $ref: '#/components/parameters/AppID'
+    post:
+      tags: [Application Configuration]
+      operationId: rollbackAppConfig
+      summary: Save a past revision as a new revision
+      description: Bearer Keys require `apps:configure` and access to the application. The default mode is `save`. An available prior configuration can also restore a deleted registration.
+      security: [{sessionCookie: [], csrfToken: []}, {bearerKey: []}, {legacyBasic: []}, {}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AppRollback'}
+      responses:
+        '200': {$ref: '#/components/responses/AppConfiguration'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/AppApplyConflict'}
+        '413': {$ref: '#/components/responses/ConfigTooLarge'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/apps/{id}/actions/{action}:
+    parameters:
+      - $ref: '#/components/parameters/AppID'
+      - $ref: '#/components/parameters/Action'
+    post:
+      tags: [Applications]
+      operationId: submitAppAction
+      summary: Queue a start, stop, or restart
+      description: Bearer Keys require `apps:operate` and access to the application. Operations are serialized. Poll the returned Location for execution status.
+      security: [{sessionCookie: [], csrfToken: []}, {bearerKey: []}, {legacyBasic: []}, {}]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody: {$ref: '#/components/requestBodies/OptionalEmptyJSON'}
+      responses:
+        '202': {$ref: '#/components/responses/OperationAccepted'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/WriteUnauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '408': {$ref: '#/components/responses/RequestTimeout'}
+        '429': {$ref: '#/components/responses/CapacityReached'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/operations/{id}:
+    parameters:
+      - $ref: '#/components/parameters/ExecutionID'
+    get:
+      tags: [Applications]
+      operationId: getOperation
+      summary: Poll an application operation
+      description: Bearer Keys require `apps:operate` and access to the associated application. Terminal records are available for 24 hours after completion. An unfinished operation is marked interrupted on server restart.
+      security: [{sessionCookie: []}, {bearerKey: []}, {legacyBasic: []}, {}]
+      responses:
+        '200': {$ref: '#/components/responses/Operation'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /api/v1/apps/{id}/logs:
+    parameters:
+      - $ref: '#/components/parameters/AppID'
+    get:
+      tags: [Applications]
+      operationId: getAppLogs
+      summary: Read historical logs or stream application logs
+      description: |
+        Bearer Keys require `logs:read` and access to the application. Without a
+        cursor, reading starts at the earliest available log. Follow `nextCursor`
+        while `hasMore` is true. The `limit` is in bytes and known configured secret
+        values are masked in the returned bytes.
+
+        An `Accept` header containing `text/event-stream` selects SSE. A query cursor
+        takes precedence over `Last-Event-ID`. The stream sends a `connected` comment,
+        unnamed events with the cursor as `id` and a JSON LogPage as `data`, and
+        `keepalive` comments while idle. A `reset` event carries an Error object and
+        closes the stream; restart pagination. Session or Key invalidation and expiry
+        also close the stream.
+      security: [{sessionCookie: []}, {bearerKey: []}, {legacyBasic: []}, {}]
+      parameters:
+        - $ref: '#/components/parameters/LogCursor'
+        - $ref: '#/components/parameters/LogLimit'
+        - $ref: '#/components/parameters/LastEventID'
+      responses:
+        '200':
+          description: JSON page or server-sent event stream, depending on Accept
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LogPage'}
+            text/event-stream:
+              schema: {type: string}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/LogConflict'}
+        '429': {$ref: '#/components/responses/CapacityReached'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/apps/{id}/jobs:
+    parameters:
+      - $ref: '#/components/parameters/AppID'
+    post:
+      tags: [Jobs]
+      operationId: submitJob
+      summary: Queue an enabled job preset with typed parameters
+      description: Bearer Keys require `jobs:run` and access to the application. Poll the returned Location. Repeating a submission with the same idempotency key and different preset or parameters returns 409.
+      security: [{sessionCookie: [], csrfToken: []}, {bearerKey: []}, {legacyBasic: []}, {}]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/JobRequest'}
+      responses:
+        '202': {$ref: '#/components/responses/JobAccepted'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/WriteUnauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '408': {$ref: '#/components/responses/RequestTimeout'}
+        '409': {description: Idempotency parameters changed or execution identity is unavailable, content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+        '429': {$ref: '#/components/responses/CapacityReached'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/jobs/{id}:
+    parameters:
+      - $ref: '#/components/parameters/ExecutionID'
+    get:
+      tags: [Jobs]
+      operationId: getJob
+      summary: Poll a job's state and result
+      description: Bearer Keys require `jobs:run`, access to the application, and ownership of the job. Administrators can read any job. Terminal records are available for 24 hours after completion. Unfinished jobs are marked interrupted on server restart.
+      security: [{sessionCookie: []}, {bearerKey: []}, {legacyBasic: []}, {}]
+      responses:
+        '200': {$ref: '#/components/responses/Job'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /api/v1/jobs/{id}/cancel:
+    parameters:
+      - $ref: '#/components/parameters/ExecutionID'
+    post:
+      tags: [Jobs]
+      operationId: cancelJob
+      summary: Request cancellation of a queued or running job
+      description: Bearer Keys require `jobs:run`, access to the application, and ownership of the job. Administrators can cancel any job. Poll the accepted job to confirm its final state.
+      security: [{sessionCookie: [], csrfToken: []}, {bearerKey: []}, {legacyBasic: []}, {}]
+      requestBody: {$ref: '#/components/requestBodies/OptionalEmptyJSON'}
+      responses:
+        '200':
+          description: Job was already terminal
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Job'}
+        '202': {$ref: '#/components/responses/JobAccepted'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/WriteUnauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '408': {$ref: '#/components/responses/RequestTimeout'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/jobs/{id}/output:
+    parameters:
+      - $ref: '#/components/parameters/ExecutionID'
+    get:
+      tags: [Jobs]
+      operationId: getJobOutput
+      summary: Download captured job output
+      description: Bearer Keys require `jobs:run`, access to the application, and ownership of the job. Administrators can read any job output. Fetch `outputUrl` once the job reports it. At most 65,536 bytes of combined stdout and stderr are captured.
+      security: [{sessionCookie: []}, {bearerKey: []}, {legacyBasic: []}, {}]
+      responses:
+        '200':
+          description: Raw job output bytes
+          headers:
+            Content-Disposition:
+              description: Attachment with a filename derived from the job ID.
+              schema: {type: string}
+          content:
+            application/octet-stream: {}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /api/v1/settings:
+    get:
+      tags: [Settings]
+      operationId: getSettings
+      summary: Read instance settings and pending listener state
+      responses:
+        '200': {$ref: '#/components/responses/Settings'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+    patch:
+      tags: [Settings]
+      operationId: updateSettings
+      summary: Update instance settings and stage listener changes
+      description: Listener address or remote-access changes are staged. A plan allowing remote access requires a recently authenticated administrator session. Other settings are saved immediately.
+      security: [{sessionCookie: [], csrfToken: []}, {}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SettingsPatch'}
+      responses:
+        '200': {$ref: '#/components/responses/Settings'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/ConfigConflict'}
+        '413': {$ref: '#/components/responses/ConfigTooLarge'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/settings/listener/validate:
+    post:
+      tags: [Settings]
+      operationId: validateListener
+      summary: Check candidate listener address and availability
+      description: Checks whether the candidate can bind at the time of validation.
+      security: [{sessionCookie: [], csrfToken: []}, {}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ListenerPlan'}
+      responses:
+        '200':
+          description: Candidate listener is available
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [available]
+                properties:
+                  available: {type: boolean, const: true}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {description: Invalid or unavailable listener, content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+        '413': {$ref: '#/components/responses/ConfigTooLarge'}
+  /api/v1/settings/listener/apply:
+    post:
+      tags: [Settings]
+      operationId: applyListener
+      summary: Request guardian handoff to the staged listener
+      description: Requires guardian mode and an unarmed staged listener. A recent administrator session is required except for a local caller applying a loopback-only listener. Confirm the active address and listener error using the settings API after the handoff.
+      security: [{sessionCookie: [], csrfToken: []}, {}]
+      requestBody: {$ref: '#/components/requestBodies/Version'}
+      responses:
+        '202':
+          description: Guardian restart requested
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RestartOperation'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/ConfigConflict'}
+        '413': {$ref: '#/components/responses/ConfigTooLarge'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/config/export:
+    get:
+      tags: [Configuration Transfer]
+      operationId: exportConfig
+      summary: Download the redacted YAML settings and saved applications
+      description: Returns the gopm bundle with `redacted` set to true. Application environment values, notification credentials and recipients, Webhook credentials, and legacy HTTP authentication credentials are removed. Includes saved application drafts.
+      responses:
+        '200':
+          description: Redacted YAML bundle
+          headers:
+            Content-Disposition:
+              schema: {type: string, const: 'attachment; filename="gopm-config.yml"'}
+          content:
+            application/yaml:
+              schema: {type: string}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /api/v1/config/import/preview:
+    post:
+      tags: [Configuration Transfer]
+      operationId: previewConfigImport
+      summary: Validate and preview a YAML import
+      description: Returns the versions needed for a commit, redacted application views, and any per-item or settings validation errors. The preview makes no persistent configuration changes.
+      security: [{sessionCookie: [], csrfToken: []}, {}]
+      requestBody: {$ref: '#/components/requestBodies/ConfigImport'}
+      responses:
+        '200': {$ref: '#/components/responses/ConfigImportResult'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/ConfigTooLarge'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/config/import:
+    post:
+      tags: [Configuration Transfer]
+      operationId: commitConfigImport
+      summary: Save application drafts or import instance settings
+      description: Select `apps` or `settings` when both are present. Use the versions reported by preview. Invalid applications fail the import with per-item errors. A settings import that stages remote access requires a recent administrator session. Existing credentials in a target are preserved for redacted imports, and authentication state is outside this import.
+      security: [{sessionCookie: [], csrfToken: []}, {}]
+      requestBody: {$ref: '#/components/requestBodies/ConfigImport'}
+      responses:
+        '200': {$ref: '#/components/responses/ConfigImportResult'}
+        '400':
+          description: Invalid import request or invalid application entries
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/Error'
+                  - $ref: '#/components/schemas/ConfigImportResult'
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/VersionConflict'}
+        '413': {$ref: '#/components/responses/ConfigTooLarge'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/nodes:
+    get:
+      tags: [Nodes]
+      operationId: listNodes
+      summary: List configured nodes and credential status
+      responses:
+        '200':
+          description: Nodes sorted by ID
+          content:
+            application/json:
+              schema: {type: array, items: {$ref: '#/components/schemas/Node'}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+    post:
+      tags: [Nodes]
+      operationId: createNode
+      summary: Register a remote HTTPS node and its outbound credential
+      description: Requires a recent administrator session. The outbound credential is unique to this node and must have the required application permissions on the remote instance.
+      security: [{sessionCookie: [], csrfToken: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/NodeCreate'}
+      responses:
+        '201': {$ref: '#/components/responses/Node'}
+        '400': {$ref: '#/components/responses/NodeBadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/NodeConflict'}
+        '415': {$ref: '#/components/responses/JSONRequired'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /api/v1/nodes/{node}:
+    parameters:
+      - $ref: '#/components/parameters/NodeID'
+    patch:
+      tags: [Nodes]
+      operationId: updateNode
+      summary: Update a remote node
+      description: Requires a recent administrator session and the current node version. A changed base URL requires a new credential.
+      security: [{sessionCookie: [], csrfToken: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/NodePatch'}
+      responses:
+        '200': {$ref: '#/components/responses/Node'}
+        '400': {$ref: '#/components/responses/NodeBadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/NodeConflict'}
+        '415': {$ref: '#/components/responses/JSONRequired'}
+        '500': {$ref: '#/components/responses/InternalError'}
+    delete:
+      tags: [Nodes]
+      operationId: deleteNode
+      summary: Remove a remote node registration
+      description: Requires a recent administrator session and the current node version.
+      security: [{sessionCookie: [], csrfToken: []}]
+      parameters:
+        - name: version
+          in: query
+          required: true
+          schema: {$ref: '#/components/schemas/Version'}
+      responses:
+        '204': {description: Node removed}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/NodeConflict'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /api/v1/nodes/{node}/apps:
+    parameters:
+      - $ref: '#/components/parameters/NodeID'
+    get:
+      tags: [Nodes]
+      operationId: listNodeApps
+      summary: List applications on a remote node
+      description: Requires a local administrator session. The node's outbound Bearer Key determines the remote application list and needs `apps:read`.
+      security: [{sessionCookie: []}]
+      responses:
+        '200': {$ref: '#/components/responses/AppList'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '502': {$ref: '#/components/responses/BadGateway'}
+        default: {$ref: '#/components/responses/NodeFailure'}
+  /api/v1/nodes/{node}/apps/{app}:
+    parameters:
+      - $ref: '#/components/parameters/NodeID'
+      - $ref: '#/components/parameters/RemoteAppID'
+    get:
+      tags: [Nodes]
+      operationId: getNodeApp
+      summary: Read a remote application state
+      description: The node's outbound Bearer Key needs `apps:read` and access to the application.
+      security: [{sessionCookie: []}]
+      responses:
+        '200': {$ref: '#/components/responses/AppStatus'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '502': {$ref: '#/components/responses/BadGateway'}
+        default: {$ref: '#/components/responses/NodeFailure'}
+  /api/v1/nodes/{node}/apps/{app}/actions/{action}:
+    parameters:
+      - $ref: '#/components/parameters/NodeID'
+      - $ref: '#/components/parameters/RemoteAppID'
+      - $ref: '#/components/parameters/Action'
+    post:
+      tags: [Nodes]
+      operationId: submitNodeAppAction
+      summary: Queue an action on a remote application
+      description: The node's outbound Bearer Key needs `apps:operate` and access to the application. When supplied, the idempotency key is scoped to the caller's session before forwarding.
+      security: [{sessionCookie: [], csrfToken: []}]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody: {$ref: '#/components/requestBodies/OptionalEmptyJSON'}
+      responses:
+        '202':
+          description: Remote application operation accepted
+          headers:
+            Location:
+              description: Local proxy URL for polling the remote operation.
+              schema: {type: string, format: uri-reference}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Operation'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '408': {$ref: '#/components/responses/NodeFailure'}
+        '429': {$ref: '#/components/responses/NodeFailure'}
+        '502': {$ref: '#/components/responses/BadGateway'}
+        '503': {$ref: '#/components/responses/NodeFailure'}
+        default: {$ref: '#/components/responses/NodeFailure'}
+  /api/v1/nodes/{node}/operations/{operation}:
+    parameters:
+      - $ref: '#/components/parameters/NodeID'
+      - $ref: '#/components/parameters/RemoteOperationID'
+    get:
+      tags: [Nodes]
+      operationId: getNodeOperation
+      summary: Poll a remote application operation
+      description: The node's outbound Bearer Key needs `apps:operate` and access to the associated application.
+      security: [{sessionCookie: []}]
+      responses:
+        '200': {$ref: '#/components/responses/Operation'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '502': {$ref: '#/components/responses/BadGateway'}
+        default: {$ref: '#/components/responses/NodeFailure'}
+  /api/v1/nodes/{node}/apps/{app}/logs:
+    parameters:
+      - $ref: '#/components/parameters/NodeID'
+      - $ref: '#/components/parameters/RemoteAppID'
+    get:
+      tags: [Nodes]
+      operationId: getNodeAppLogs
+      summary: Read a JSON page of remote application logs
+      description: The node's outbound Bearer Key needs `logs:read` and access to the application. The proxy forwards `cursor` and `limit` and requests a JSON page from the remote node.
+      security: [{sessionCookie: []}]
+      parameters:
+        - $ref: '#/components/parameters/LogCursor'
+        - $ref: '#/components/parameters/LogLimit'
+      responses:
+        '200':
+          description: Remote log page
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LogPage'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/NodeFailure'}
+        '502': {$ref: '#/components/responses/BadGateway'}
+        '503': {$ref: '#/components/responses/NodeFailure'}
+        default: {$ref: '#/components/responses/NodeFailure'}
+  /api/restart:
+    get:
+      tags: [Instance Lifecycle]
+      operationId: getInstanceRestart
+      summary: Read the latest instance restart status
+      description: CLI compatibility endpoint. Bearer Keys require `instance:operate`, which has no application assignment requirement.
+      security: [{sessionCookie: []}, {bearerKey: []}, {legacyBasic: []}, {}]
+      responses:
+        '200':
+          description: Most recent restart operation, with an empty operation ID before the first restart
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RestartOperation'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/TextForbidden'}
+    post:
+      tags: [Instance Lifecycle]
+      operationId: restartInstance
+      summary: Request a graceful instance restart through the guardian
+      description: CLI compatibility endpoint. Requires guardian mode. Bearer Keys require `instance:operate`, which has no application assignment requirement. Poll GET on this path for the restart status.
+      security: [{sessionCookie: [], csrfToken: []}, {bearerKey: []}, {legacyBasic: []}, {}]
+      responses:
+        '202':
+          description: Restart accepted or an existing restart is already in progress
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RestartOperation'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/TextForbidden'}
+        '408':
+          description: The request was canceled before the operation began
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503':
+          description: Guardian mode is unavailable or the instance is draining
+  /api/shutdown:
+    post:
+      tags: [Instance Lifecycle]
+      operationId: shutdownInstance
+      summary: Request a graceful instance shutdown
+      description: CLI compatibility endpoint. Bearer Keys require `instance:operate`, which has no application assignment requirement. The legacy result uses `status` 0 for success and 1 for a cleanup error, both returned with HTTP 200.
+      security: [{sessionCookie: [], csrfToken: []}, {bearerKey: []}, {legacyBasic: []}, {}]
+      responses:
+        '200':
+          description: Shutdown result
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, value]
+                properties:
+                  status: {type: integer, enum: [0, 1]}
+                  value: {type: string}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/TextForbidden'}
+        '408':
+          description: The request was canceled before the operation began
+        '409':
+          description: An instance restart is in progress
+  /webhooks/{name}/github:
+    parameters:
+      - $ref: '#/components/parameters/WebhookAppID'
+    post:
+      tags: [Webhooks]
+      operationId: triggerGitHubWebhook
+      summary: Trigger an enabled application Webhook with a GitHub signature
+      description: Requires an enabled application Webhook. Sign the exact request bytes and send the configured event in `X-GitHub-Event`. Legacy Webhooks with no event list accept any event. A caller also sending a valid administrator session must supply CSRF.
+      security: [{githubSignature: []}]
+      parameters:
+        - name: X-GitHub-Event
+          in: header
+          description: GitHub event name. Required when the Webhook has an event allowlist.
+          schema: {type: string}
+      requestBody: {$ref: '#/components/requestBodies/WebhookBody'}
+      responses:
+        '200': {$ref: '#/components/responses/WebhookTriggered'}
+        '400': {$ref: '#/components/responses/TextBadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/TextForbidden'}
+        '409': {$ref: '#/components/responses/TextConflict'}
+        '500': {$ref: '#/components/responses/TextInternalError'}
+        '503': {$ref: '#/components/responses/TextUnavailable'}
+  /webhooks/{name}/trigger:
+    parameters:
+      - $ref: '#/components/parameters/WebhookAppID'
+    post:
+      tags: [Webhooks]
+      operationId: triggerKeyWebhook
+      summary: Trigger an enabled application Webhook with its dedicated Key
+      description: Requires an enabled application Webhook and a matching dedicated Key. A caller also sending a valid administrator session must supply CSRF.
+      security: [{webhookKey: []}]
+      parameters:
+        - name: X-Gopm-Event
+          in: header
+          description: Configured event name. Required when the Webhook has an event allowlist.
+          schema: {type: string}
+      requestBody: {$ref: '#/components/requestBodies/WebhookBody'}
+      responses:
+        '200': {$ref: '#/components/responses/WebhookTriggered'}
+        '400': {$ref: '#/components/responses/TextBadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/TextForbidden'}
+        '409': {$ref: '#/components/responses/TextConflict'}
+        '500': {$ref: '#/components/responses/TextInternalError'}
+        '503': {$ref: '#/components/responses/TextUnavailable'}
+components:
+  securitySchemes:
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: gopm_session
+      description: Administrator session issued by login or initial setup. Sessions last 12 hours and are held in memory.
+    csrfToken:
+      type: apiKey
+      in: header
+      name: X-CSRF-Token
+      description: CSRF token from the authentication status response for the same session.
+    bearerKey:
+      type: http
+      scheme: bearer
+      bearerFormat: gopm API Key
+      description: Active API Key from the one-time creation or rotation response. Send the full token in the Authorization header.
+    legacyBasic:
+      type: http
+      scheme: basic
+      description: Available only when legacy Basic compatibility is explicitly enabled and until the administrator's first successful migration login.
+    githubSignature:
+      type: apiKey
+      in: header
+      name: X-Hub-Signature-256
+      description: HMAC-SHA-256 over the raw HTTP body, using the application's GitHub Webhook secret. Prefix the hexadecimal digest with `sha256=`.
+    webhookKey:
+      type: apiKey
+      in: header
+      name: X-Gopm-Webhook-Key
+      description: Dedicated trigger credential configured for the application.
+  headers:
+    SessionCookie:
+      description: The gopm_session cookie uses Path=/, HttpOnly, SameSite=Strict and Secure for HTTPS. Logout expires it.
+      schema: {type: string}
+    ExecutionLocation:
+      description: Relative URL for polling the accepted execution.
+      schema: {type: string, format: uri-reference}
+  parameters:
+    DocumentRange:
+      name: Range
+      in: header
+      description: Optional HTTP byte range for the document.
+      schema: {type: string}
+    KeyID:
+      name: id
+      in: path
+      required: true
+      description: Public ID from the Key list or creation response.
+      schema: {$ref: '#/components/schemas/KeyID'}
+    AppID:
+      name: id
+      in: path
+      required: true
+      description: Application configuration ID. Previously registered applications may have IDs outside the current registration constraints.
+      schema: {type: string, minLength: 1}
+    ExecutionID:
+      name: id
+      in: path
+      required: true
+      schema: {$ref: '#/components/schemas/ExecutionID'}
+    Action:
+      name: action
+      in: path
+      required: true
+      schema: {$ref: '#/components/schemas/AppAction'}
+    NodeID:
+      name: node
+      in: path
+      required: true
+      schema: {$ref: '#/components/schemas/NodeID'}
+    RemoteAppID:
+      name: app
+      in: path
+      required: true
+      description: Remote application ID. Slashes, backslashes, percent signs, dot segments and ASCII control characters are rejected.
+      schema: {type: string, minLength: 1, maxLength: 256}
+    RemoteOperationID:
+      name: operation
+      in: path
+      required: true
+      schema: {$ref: '#/components/schemas/ExecutionID'}
+    WebhookAppID:
+      name: name
+      in: path
+      required: true
+      description: ID of the application bound to the Webhook.
+      schema: {type: string, minLength: 1}
+    OptionalVersion:
+      name: version
+      in: query
+      description: Latest saved configuration version. Required when no version is supplied in the body.
+      schema: {$ref: '#/components/schemas/Version'}
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      description: Supply at most one header. Replays are scoped to the caller identity, the application, and the action while the execution record is retained.
+      schema: {type: string, minLength: 1, maxLength: 128, pattern: '^[!-~]+$'}
+    LogCursor:
+      name: cursor
+      in: query
+      description: Opaque cursor from the previous page or event ID. Omit to start at the earliest available log.
+      schema: {type: string, maxLength: 512}
+    LogLimit:
+      name: limit
+      in: query
+      description: Maximum number of log bytes in a page or SSE event.
+      schema: {type: integer, minimum: 1, maximum: 131072, default: 16384}
+    LastEventID:
+      name: Last-Event-ID
+      in: header
+      description: Resume cursor used when requesting SSE without a query cursor.
+      schema: {type: string, maxLength: 512}
+  requestBodies:
+    SetupCredentials:
+      required: true
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/SetupCredentials'}
+    LoginCredentials:
+      required: true
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/LoginCredentials'}
+    Version:
+      required: true
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/VersionRequest'}
+    OptionalEmptyJSON:
+      description: Omit the body or send an empty JSON object. The request body limit is 16 KiB.
+      content:
+        application/json:
+          schema: {type: object, additionalProperties: false}
+    ConfigImport:
+      required: true
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ConfigImport'}
+    WebhookBody:
+      description: Up to 2 MiB of raw request data. The handler accepts any media type.
+      content:
+        '*/*': {}
+  responses:
+    Unauthorized:
+      description: Credentials required, invalid, or expired
+      content:
+        text/plain:
+          schema: {type: string}
+    WriteUnauthorized:
+      description: Credentials required, invalid, or expired before the write was admitted
+      content:
+        text/plain:
+          schema: {type: string}
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    TextForbidden:
+      description: Request origin, credentials, or CSRF check failed, or recent administrator authentication is required
+      content:
+        text/plain:
+          schema: {type: string}
+    Forbidden:
+      description: Request origin, CSRF, scope, app access, ownership, or administrator-session requirement failed
+      content:
+        text/plain:
+          schema: {type: string}
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    TextBadRequest:
+      description: Malformed or invalid request
+      content:
+        text/plain:
+          schema: {type: string}
+    BadRequest:
+      description: Malformed or invalid request
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    NodeBadRequest:
+      description: Malformed node request or invalid node settings
+      content:
+        text/plain:
+          schema: {type: string}
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    TextNotFound:
+      description: Resource not found
+      content:
+        text/plain:
+          schema: {type: string}
+    NotFound:
+      description: Resource not found or no longer available
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    RequestTimeout:
+      description: Request canceled before the write was admitted
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    TextConflict:
+      description: Resource state or capacity conflicts with the request
+      content:
+        text/plain:
+          schema: {type: string}
+    VersionConflict:
+      description: Configuration version changed. Reload the resource using the current version in the response.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/VersionConflict'}
+    ConfigConflict:
+      description: Configuration version changed or runtime changes could not be applied
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: '#/components/schemas/VersionConflict'
+              - $ref: '#/components/schemas/Error'
+    AppSaveConflict:
+      description: The application already exists, the version changed, or the saved configuration failed to apply.
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: '#/components/schemas/VersionConflict'
+              - $ref: '#/components/schemas/Error'
+              - $ref: '#/components/schemas/FailedAppConfiguration'
+    AppApplyConflict:
+      description: The supplied version changed or the saved configuration failed to apply. On apply failure, read the returned revision and apply error.
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: '#/components/schemas/VersionConflict'
+              - $ref: '#/components/schemas/FailedAppConfiguration'
+    LogConflict:
+      description: Cursor expired or file changed, or the log directory is ambiguous. Restart pagination for a stale cursor.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    NodeConflict:
+      description: Stale node version, duplicate node ID or credential, or node limit reached
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    ConfigTooLarge:
+      description: Configuration request exceeds 2 MiB
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    JSONRequired:
+      description: The request must use Content-Type application/json
+      content:
+        text/plain:
+          schema: {type: string}
+    CapacityReached:
+      description: Execution queue, execution record, or log stream capacity reached
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    InternalError:
+      description: The server could not load, save, or finalize the operation
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    TextInternalError:
+      description: The server could not complete the operation
+      content:
+        text/plain:
+          schema: {type: string}
+    Unavailable:
+      description: The worker is draining, storage is unavailable, or logs could not be read or redacted
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    TextUnavailable:
+      description: The worker or required service is unavailable
+      content:
+        text/plain:
+          schema: {type: string}
+    BadGateway:
+      description: The remote node is unavailable, redirected the request, rejected its credential, or provided an invalid response
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    NodeFailure:
+      description: Remote failure status passed through with a generic error. Remote 401 responses and redirects return 502 instead.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    SessionIssued:
+      description: Administrator session issued
+      headers:
+        Set-Cookie: {$ref: '#/components/headers/SessionCookie'}
+    KeyIssued:
+      description: Active Key created and ready to use. This is the only response containing its raw token.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/IssuedKey'}
+    KeyUpdated:
+      description: Current public Key metadata
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Key'}
+    AppList:
+      description: Applications visible to the caller
+      content:
+        application/json:
+          schema: {type: array, items: {$ref: '#/components/schemas/AppStatus'}}
+    AppStatus:
+      description: Application state and capabilities
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/AppStatus'}
+    AppConfiguration:
+      description: Application configuration with deployment status and secret status indicators
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/AppConfiguration'}
+    Operation:
+      description: Application operation state
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Operation'}
+    OperationAccepted:
+      description: Application operation accepted or replayed
+      headers:
+        Location: {$ref: '#/components/headers/ExecutionLocation'}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Operation'}
+    Job:
+      description: Job state and result when available
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Job'}
+    JobAccepted:
+      description: Job submission or cancellation accepted
+      headers:
+        Location: {$ref: '#/components/headers/ExecutionLocation'}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Job'}
+    Settings:
+      description: Current settings and staged listener status
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Settings'}
+    ConfigImportResult:
+      description: Preview or import results
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ConfigImportResult'}
+    Node:
+      description: Node registration with public metadata
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Node'}
+    WebhookTriggered:
+      description: Webhook command accepted for asynchronous execution
+      content:
+        text/plain:
+          schema: {type: string, const: success triggered}
+  schemas:
+    Error:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error: {type: string}
+    Version:
+      type: integer
+      minimum: 0
+      maximum: 18446744073709551615
+    VersionConflict:
+      type: object
+      required: [error, version]
+      properties:
+        error: {type: string, const: configuration version changed}
+        version: {$ref: '#/components/schemas/Version'}
+    VersionRequest:
+      type: object
+      additionalProperties: false
+      required: [version]
+      properties:
+        version: {$ref: '#/components/schemas/Version'}
+    Timestamp:
+      type: string
+      format: date-time
+    AuthStatus:
+      type: object
+      required: [protected, authenticated, local, csrf, username, recent]
+      properties:
+        protected: {type: boolean}
+        authenticated: {type: boolean, description: True for an administrator session or direct local access.}
+        local: {type: boolean}
+        csrf: {type: string, description: Session CSRF token or an empty string.}
+        username: {type: string, description: Account name for an administrator session or an empty string.}
+        recent: {type: boolean, description: Whether the session qualifies for sensitive actions.}
+        defaultCredentials: {type: boolean, description: Whether the default credentials are active and available from this local connection.}
+    Credentials:
+      type: object
+      additionalProperties: false
+      properties:
+        username: {type: string, maxLength: 128}
+        password: {type: string, format: password, writeOnly: true, maxLength: 512}
+        newPassword: {type: string, format: password, writeOnly: true, maxLength: 512}
+    SetupCredentials:
+      allOf:
+        - $ref: '#/components/schemas/Credentials'
+        - required: [username, password]
+          properties:
+            username: {minLength: 1, description: Required after trimming surrounding whitespace. Limit is in bytes.}
+            password: {minLength: 7, description: Requires at least 7 Unicode characters and at most 512 bytes. No character complexity requirements.}
+    LoginCredentials:
+      allOf:
+        - $ref: '#/components/schemas/Credentials'
+        - required: [username, password]
+          description: The username and password are limited to 128 and 512 bytes respectively. Legacy passwords may be shorter than the setup minimum.
+    Reauthentication:
+      allOf:
+        - $ref: '#/components/schemas/Credentials'
+        - required: [password]
+          description: Supply the current password of the signed-in administrator. The account name is determined by the session.
+    PasswordChange:
+      allOf:
+        - $ref: '#/components/schemas/Credentials'
+        - required: [password, newPassword]
+          properties:
+            username: {description: Omit or leave blank to keep the current username.}
+            newPassword: {minLength: 7, description: Requires at least 7 Unicode characters and at most 512 bytes. No character complexity requirements.}
+    KeyID:
+      type: string
+      pattern: '^gopm_[A-Za-z0-9_-]{16}$'
+    KeyScope:
+      type: string
+      enum: ['apps:read', 'apps:operate', 'apps:configure', 'apps:register', 'logs:read', 'jobs:run', 'instance:operate']
+    KeyExpiration:
+      type: [string, 'null']
+      format: date-time
+      description: Future expiration up to one calendar year from the current time, or null where no expiration applies.
+    KeySettings:
+      type: object
+      required: [name, scopes]
+      properties:
+        name: {type: string, minLength: 1, maxLength: 128, description: Must be nonblank after trimming and at most 128 bytes.}
+        scopes:
+          type: array
+          minItems: 1
+          maxItems: 8
+          items: {$ref: '#/components/schemas/KeyScope'}
+        apps:
+          description: App IDs or `*` for all apps. During creation an omitted or null list defaults to `['*']`.
+          type: [array, 'null']
+          maxItems: 256
+          items: {type: string, minLength: 1, maxLength: 256, description: App ID without slash, backslash, or NUL.}
+        expiresAt: {$ref: '#/components/schemas/KeyExpiration'}
+    CreateKey:
+      allOf:
+        - $ref: '#/components/schemas/KeySettings'
+        - properties:
+            action: {type: string, description: Optional and ignored on creation.}
+          if:
+            properties:
+              scopes:
+                contains: {enum: ['apps:read', 'apps:operate', 'apps:configure', 'logs:read', 'jobs:run']}
+          then:
+            properties:
+              apps: {minItems: 1}
+      unevaluatedProperties: false
+    RotateKey:
+      type: object
+      required: [action]
+      additionalProperties: false
+      properties:
+        action: {type: string, const: rotate}
+        expiresAt: {$ref: '#/components/schemas/KeyExpiration'}
+        name: {type: string, description: Ignored. The name is copied from the existing Key.}
+        scopes: {type: [array, 'null'], items: {type: string}, description: Ignored. Scopes are copied from the existing Key.}
+        apps: {type: [array, 'null'], items: {type: string}, description: Ignored. Apps are copied from the existing Key.}
+    ChangeKey:
+      type: object
+      required: [action]
+      properties:
+        action: {type: string, enum: [enable, disable, revoke, update]}
+      if:
+        properties:
+          action: {const: update}
+      then:
+        $ref: '#/components/schemas/KeySettings'
+        if:
+          properties:
+            scopes:
+              contains: {enum: ['apps:read', 'apps:operate', 'apps:configure', 'logs:read', 'jobs:run']}
+        then:
+          required: [apps]
+          properties:
+            apps: {type: array, minItems: 1}
+      else:
+        properties:
+          name: {type: string, description: Ignored for this action.}
+          scopes: {type: [array, 'null'], items: {type: string}, description: Ignored for this action.}
+          apps: {type: [array, 'null'], items: {type: string}, description: Ignored for this action.}
+          expiresAt: {$ref: '#/components/schemas/KeyExpiration', description: Ignored for this action.}
+      unevaluatedProperties: false
+    Key:
+      type: object
+      required: [id, name, scopes, apps, state, createdAt, expiresAt, lastUsed]
+      properties:
+        id: {$ref: '#/components/schemas/KeyID'}
+        name: {type: string}
+        scopes:
+          type: array
+          items:
+            type: string
+            description: One of the current KeyScope values or a historical stored scope such as `nodes:join`.
+        apps: {type: [array, 'null'], items: {type: string}}
+        state: {type: string, enum: [pending, active, disabled, expired, revoked]}
+        createdAt: {$ref: '#/components/schemas/Timestamp'}
+        expiresAt: {type: [string, 'null'], format: date-time, description: Expiration timestamp or null when the Key does not expire.}
+        lastUsed:
+          $ref: '#/components/schemas/Timestamp'
+          description: Last recorded use, or the zero timestamp for an unused Key.
+    IssuedKey:
+      type: object
+      required: [key, token]
+      properties:
+        key: {$ref: '#/components/schemas/Key'}
+        token: {type: string, format: password, description: Full credential returned only on creation or rotation.}
+    AuditEntry:
+      type: object
+      required: [at, requestId, actor, method, resource, status]
+      properties:
+        at: {$ref: '#/components/schemas/Timestamp'}
+        requestId: {type: string}
+        actor: {type: string}
+        method: {type: string}
+        resource: {type: string}
+        app: {type: string}
+        status: {type: integer, description: HTTP response status.}
+    AppAction:
+      type: string
+      enum: [start, stop, restart]
+    ProcessState:
+      type: string
+      enum: [stopped, running, stopping, 'retry wait', fatal]
+    AppStatus:
+      type: object
+      required: [id, name, status, desiredState, savedVersion, appliedVersion, capabilities]
+      properties:
+        id: {type: string}
+        name: {type: string, description: Display name, falling back to the application ID.}
+        status: {$ref: '#/components/schemas/ProcessState'}
+        desiredState: {type: string, enum: [stopped, running]}
+        savedVersion: {$ref: '#/components/schemas/Version'}
+        appliedVersion: {$ref: '#/components/schemas/Version'}
+        capabilities: {$ref: '#/components/schemas/AppCapabilities'}
+    AppCapabilities:
+      type: object
+      required: [actions, historicalLogs, logStream, desktop, serviceControl, userSwitching, platform, jobs]
+      properties:
+        actions: {type: array, items: {$ref: '#/components/schemas/AppAction'}}
+        historicalLogs: {type: boolean}
+        logStream: {type: boolean}
+        desktop: {type: boolean}
+        serviceControl: {type: boolean}
+        userSwitching: {type: boolean}
+        platform: {type: string, description: Go operating system name of the worker.}
+        jobs: {type: array, items: {$ref: '#/components/schemas/JobPreset'}}
+    ExecutionID:
+      type: string
+      pattern: '^[0-9a-f]{32}$'
+    Execution:
+      type: object
+      required: [id, appId, action, status, createdAt]
+      properties:
+        id: {$ref: '#/components/schemas/ExecutionID'}
+        appId: {type: string}
+        action: {type: string}
+        status: {type: string}
+        error: {type: string}
+        createdAt: {$ref: '#/components/schemas/Timestamp'}
+        startedAt: {$ref: '#/components/schemas/Timestamp'}
+        finishedAt: {$ref: '#/components/schemas/Timestamp'}
+        durationMs: {type: integer, minimum: 0}
+        persistenceError: {type: string}
+    Operation:
+      allOf:
+        - $ref: '#/components/schemas/Execution'
+        - properties:
+            action: {$ref: '#/components/schemas/AppAction'}
+            status: {enum: [queued, running, succeeded, failed, interrupted]}
+    Job:
+      allOf:
+        - $ref: '#/components/schemas/Execution'
+        - required: [presetId]
+          properties:
+            action: {const: job}
+            status: {enum: [queued, running, succeeded, failed, canceled, timed_out, interrupted]}
+            presetId: {$ref: '#/components/schemas/JobIdentifier'}
+            exitCode: {type: integer, description: Process exit code when available.}
+            cancelRequested: {type: boolean}
+            outputUrl: {type: string, format: uri-reference}
+            outputTruncated: {type: boolean}
+    JobIdentifier:
+      type: string
+      pattern: '^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$'
+    JobParameter:
+      type: object
+      additionalProperties: false
+      required: [name, type]
+      properties:
+        name: {$ref: '#/components/schemas/JobIdentifier'}
+        type: {type: string, enum: [string, integer, boolean]}
+    JobPreset:
+      type: object
+      required: [id, parameters, timeoutSeconds]
+      properties:
+        id: {$ref: '#/components/schemas/JobIdentifier'}
+        parameters: {type: array, items: {$ref: '#/components/schemas/JobParameter'}}
+        timeoutSeconds: {type: integer, minimum: 1, maximum: 300}
+    JobSpecView:
+      type: object
+      required: [id, enabled, executable]
+      properties:
+        id: {type: string}
+        enabled: {type: boolean}
+        executable: {type: string}
+        args: {type: array, items: {type: string}}
+        parameters:
+          type: array
+          items:
+            type: object
+            required: [name, type]
+            properties:
+              name: {type: string}
+              type: {type: string}
+        directory: {type: string}
+        timeoutSeconds: {type: integer}
+    JobSpec:
+      type: object
+      additionalProperties: false
+      required: [id, executable]
+      properties:
+        id: {$ref: '#/components/schemas/JobIdentifier'}
+        enabled: {type: boolean, default: false}
+        executable: {type: string, maxLength: 4096, description: Absolute path to a directly executable file.}
+        args:
+          type: array
+          maxItems: 32
+          items: {type: string, maxLength: 1024}
+          description: Fixed arguments followed by parameter values in declaration order.
+        parameters:
+          type: array
+          maxItems: 16
+          items: {$ref: '#/components/schemas/JobParameter'}
+          description: Parameter names must be unique.
+        directory: {type: string, maxLength: 4096, description: Absolute working directory. An empty or omitted value uses the server configuration directory.}
+        timeoutSeconds: {type: integer, minimum: 0, maximum: 300, description: A zero or omitted value uses 30 seconds.}
+    JobRequest:
+      type: object
+      additionalProperties: false
+      required: [presetId]
+      properties:
+        presetId: {$ref: '#/components/schemas/JobIdentifier'}
+        parameters:
+          type: [object, 'null']
+          maxProperties: 16
+          description: Supply exactly the names and types declared by the preset. An omitted or null object is treated as empty. Strings are limited to 1024 bytes and cannot start with a hyphen or contain NUL. Integers must be written as signed 64-bit JSON integers without a fraction or exponent.
+          additionalProperties:
+            oneOf:
+              - {type: string, maxLength: 1024}
+              - {type: integer, minimum: -9223372036854775808, maximum: 9223372036854775807}
+              - {type: boolean}
+    LogPage:
+      type: object
+      required: [data, bytesRead, hasMore]
+      properties:
+        data: {type: string, description: Log chunk as UTF-8 text. Invalid UTF-8 bytes are replaced here.}
+        dataBase64: {type: string, contentEncoding: base64, description: Lossless base64 encoding of the returned log bytes when they are invalid UTF-8.}
+        bytesRead: {type: integer, minimum: 0, maximum: 131072}
+        nextCursor: {type: string, maxLength: 512, description: Opaque cursor immediately after this page, also useful to resume as new data arrives.}
+        hasMore: {type: boolean}
+    StringSecretEdit:
+      type: object
+      additionalProperties: false
+      required: [action]
+      properties:
+        action: {type: string, enum: [keep, replace, clear]}
+        value: {type: [string, 'null'], format: password, writeOnly: true}
+      if:
+        properties:
+          action: {const: replace}
+      then:
+        required: [value]
+        properties:
+          value: {type: string}
+      else:
+        properties:
+          value: {type: 'null'}
+    StringListSecretEdit:
+      type: object
+      additionalProperties: false
+      required: [action]
+      properties:
+        action: {type: string, enum: [keep, replace, clear]}
+        value: {type: [array, 'null'], items: {type: string}, writeOnly: true}
+      if:
+        properties:
+          action: {const: replace}
+      then:
+        required: [value]
+        properties:
+          value: {type: array}
+      else:
+        properties:
+          value: {type: 'null'}
+    DingtalkGroupsEdit:
+      type: object
+      additionalProperties: false
+      required: [action]
+      properties:
+        action: {type: string, enum: [keep, replace, clear]}
+        value:
+          type: [array, 'null']
+          maxItems: 100
+          writeOnly: true
+          items:
+            type: object
+            additionalProperties: false
+            required: [secret]
+            properties:
+              secret: {type: string, minLength: 1, format: password, writeOnly: true}
+              mobiles: {type: [array, 'null'], maxItems: 100, items: {type: string}}
+      if:
+        properties:
+          action: {const: replace}
+      then:
+        required: [value]
+        properties:
+          value: {type: array}
+      else:
+        properties:
+          value: {type: 'null'}
+    NotificationSecretsPatch:
+      type: object
+      properties:
+        pushoverToken: {$ref: '#/components/schemas/StringSecretEdit'}
+        pushoverUsers:
+          allOf:
+            - $ref: '#/components/schemas/StringListSecretEdit'
+            - properties:
+                value: {maxItems: 100}
+        dingtalkGroups: {$ref: '#/components/schemas/DingtalkGroupsEdit'}
+    NotificationMode:
+      type: string
+      enum: [inherit, override, disabled]
+    AppNotificationsPatch:
+      allOf:
+        - $ref: '#/components/schemas/NotificationSecretsPatch'
+        - properties:
+            mode: {$ref: '#/components/schemas/NotificationMode'}
+      unevaluatedProperties: false
+    GlobalNotificationsPatch:
+      $ref: '#/components/schemas/NotificationSecretsPatch'
+      unevaluatedProperties: false
+    NotificationStatus:
+      type: object
+      required: [mode, pushoverTokenConfigured, pushoverUsersCount, dingtalkGroupsCount]
+      properties:
+        mode:
+          anyOf:
+            - $ref: '#/components/schemas/NotificationMode'
+            - {const: global}
+        pushoverTokenConfigured: {type: boolean}
+        pushoverUsersCount: {type: integer, minimum: 0}
+        dingtalkGroupsCount: {type: integer, minimum: 0}
+    WebhookPatch:
+      type: object
+      additionalProperties: false
+      description: An explicitly enabled Webhook requires a nonblank command, at least one credential, and an event allowlist.
+      properties:
+        enabled: {type: boolean}
+        events:
+          type: array
+          uniqueItems: true
+          items: {type: string, minLength: 1, maxLength: 64, description: Letters, digits, underscores, or hyphens.}
+        command: {type: string}
+        timeout: {type: integer, minimum: 0, maximum: 86400, description: Seconds. Zero uses the default of 30 seconds.}
+        secret: {$ref: '#/components/schemas/StringSecretEdit'}
+        key: {$ref: '#/components/schemas/StringSecretEdit'}
+    WebhookStatus:
+      type: object
+      required: [enabled, events, command, timeout, secretConfigured, keyConfigured, legacy]
+      properties:
+        enabled: {type: boolean}
+        events: {type: [array, 'null'], items: {type: string}}
+        command: {type: string}
+        timeout: {type: integer, description: Seconds.}
+        secretConfigured: {type: boolean}
+        keyConfigured: {type: boolean}
+        legacy: {type: boolean}
+    LogFields:
+      type: object
+      properties:
+        daily: {type: boolean}
+        maxSizeMB: {type: integer}
+        maxAgeDays: {type: integer}
+        maxBackups: {type: integer}
+    LogPolicy:
+      description: A supplied policy replaces the resource's overrides. Omitted settings inherit defaults. The policy takes effect when the log is next opened.
+      allOf:
+        - $ref: '#/components/schemas/LogFields'
+        - properties:
+            maxSizeMB: {minimum: 1, maximum: 1024}
+            maxAgeDays: {minimum: 0, maximum: 3650, description: Zero disables age-based removal.}
+            maxBackups: {minimum: 0, maximum: 10000, description: Zero disables count-based removal.}
+      unevaluatedProperties: false
+    AppConfigFields:
+      type: object
+      properties:
+        displayName: {type: string}
+        command: {type: string}
+        stopCommand: {type: string}
+        directory: {type: string}
+        user: {type: string}
+        startAuto: {type: boolean}
+        startRetries: {type: integer}
+        startSeconds: {type: integer}
+        stopTimeout: {type: integer}
+    AppConfigPatch:
+      allOf:
+        - $ref: '#/components/schemas/AppConfigFields'
+        - properties:
+            displayName: {maxLength: 256}
+            command: {minLength: 1, description: Must contain non-whitespace text and no NUL characters.}
+            user: {description: Set to an empty string to use the worker account. A separate execution account requires platform support and a privileged worker.}
+            startRetries: {minimum: 0, maximum: 1000, description: Additional attempts per explicit start.}
+            startSeconds: {minimum: 0, maximum: 86400, description: Compatibility setting in seconds.}
+            stopTimeout: {minimum: 0, maximum: 86400, description: Seconds.}
+            environ:
+              $ref: '#/components/schemas/StringListSecretEdit'
+              description: Replacement values are unique NAME=value entries. Environment values are write-only.
+            notifications: {$ref: '#/components/schemas/AppNotificationsPatch'}
+            webhook: {$ref: '#/components/schemas/WebhookPatch'}
+            log: {$ref: '#/components/schemas/LogPolicy'}
+            jobs:
+              type: array
+              maxItems: 32
+              items: {$ref: '#/components/schemas/JobSpec'}
+              description: Replaces the list of registered jobs. Preset IDs must be unique.
+    ConfigMode:
+      type: string
+      enum: [save, apply]
+    CreateApp:
+      allOf:
+        - $ref: '#/components/schemas/AppConfigPatch'
+        - required: [appId, command]
+          properties:
+            appId:
+              type: string
+              minLength: 1
+              maxLength: 128
+              description: Immutable ID of up to 128 bytes. Dot, dot-dot, asterisk, surrounding whitespace, slashes, backslashes and control characters are disallowed.
+            mode:
+              $ref: '#/components/schemas/ConfigMode'
+              default: apply
+            version:
+              $ref: '#/components/schemas/Version'
+              description: Optional current revision. Use 0 for an ID with no history.
+      unevaluatedProperties: false
+    UpdateApp:
+      allOf:
+        - $ref: '#/components/schemas/AppConfigPatch'
+        - required: [version]
+          properties:
+            version: {$ref: '#/components/schemas/Version'}
+            mode: {$ref: '#/components/schemas/ConfigMode', default: save}
+      unevaluatedProperties: false
+    AppRollback:
+      type: object
+      additionalProperties: false
+      required: [version, targetVersion]
+      properties:
+        version: {$ref: '#/components/schemas/Version'}
+        targetVersion: {$ref: '#/components/schemas/Version'}
+        mode: {$ref: '#/components/schemas/ConfigMode', default: save}
+    AppConfigView:
+      allOf:
+        - $ref: '#/components/schemas/AppConfigFields'
+        - required: [appId, displayName, command, stopCommand, directory, user, startAuto, startRetries, startSeconds, stopTimeout, log, jobs, environ, notifications, webhook]
+          properties:
+            appId: {type: string}
+            log: {$ref: '#/components/schemas/LogFields'}
+            jobs:
+              type: [array, 'null']
+              items: {$ref: '#/components/schemas/JobSpecView'}
+              description: An import preview with a validation error can contain invalid preset values.
+            environ:
+              type: object
+              required: [configured, count]
+              properties:
+                configured: {type: boolean}
+                count: {type: integer, minimum: 0}
+            notifications: {$ref: '#/components/schemas/NotificationStatus'}
+            webhook: {$ref: '#/components/schemas/WebhookStatus'}
+    AppConfiguration:
+      type: object
+      required: [appId, savedVersion, runningVersion, applyStatus, applyError, processState, needsRestart, config]
+      properties:
+        appId: {type: string}
+        savedVersion: {$ref: '#/components/schemas/Version'}
+        runningVersion: {$ref: '#/components/schemas/Version', description: Zero when there is no effective registration.}
+        applyStatus: {type: string, enum: [pending, applied, failed]}
+        applyError: {type: string}
+        processState:
+          anyOf:
+            - $ref: '#/components/schemas/ProcessState'
+            - {const: unregistered}
+        needsRestart: {type: boolean}
+        config: {$ref: '#/components/schemas/AppConfigView'}
+    FailedAppConfiguration:
+      allOf:
+        - $ref: '#/components/schemas/AppConfiguration'
+        - properties:
+            applyStatus: {const: failed}
+    AppConfigHistory:
+      type: object
+      required: [history]
+      properties:
+        history:
+          type: array
+          items:
+            type: object
+            required: [version, at, action, config]
+            properties:
+              version: {$ref: '#/components/schemas/Version'}
+              at: {$ref: '#/components/schemas/Timestamp'}
+              action: {type: string, enum: [external, create, save, delete, rollback, import]}
+              config:
+                anyOf:
+                  - $ref: '#/components/schemas/AppConfigView'
+                  - {type: 'null'}
+    ListenerPlan:
+      type: object
+      additionalProperties: false
+      required: [address]
+      properties:
+        address: {type: string, description: An IP address or localhost with a port from 1 to 65535. A non-loopback binding requires allowRemote.}
+        allowRemote: {type: boolean, default: false}
+        armed: {type: boolean, description: Ignored when validating a candidate. On a staged listener, true means guardian handoff has been requested.}
+    Settings:
+      type: object
+      required: [version, name, address, allowRemote, master, clientURL, log, notifications, pendingListener, listenerError, listenerApplyAvailable]
+      properties:
+        version: {$ref: '#/components/schemas/Version'}
+        name: {type: string}
+        address: {type: string, description: Currently effective listener address.}
+        allowRemote: {type: boolean}
+        master: {type: string}
+        clientURL: {type: string}
+        log: {$ref: '#/components/schemas/LogFields'}
+        notifications: {$ref: '#/components/schemas/NotificationStatus'}
+        pendingListener:
+          anyOf:
+            - $ref: '#/components/schemas/ListenerPlan'
+            - {type: 'null'}
+        listenerError: {type: string}
+        listenerApplyAvailable: {type: boolean, description: Whether guardian mode is enabled.}
+    SettingsPatch:
+      type: object
+      additionalProperties: false
+      required: [version]
+      properties:
+        version: {$ref: '#/components/schemas/Version'}
+        name: {type: string, maxLength: 256}
+        address: {type: string, description: Candidate listener address.}
+        allowRemote: {type: boolean, description: Candidate remote access setting.}
+        master: {type: string, description: Distributed master host with an optional port, or blank.}
+        clientURL: {type: string, description: HTTP or HTTPS URL without credentials, query, or fragment, or blank.}
+        log: {$ref: '#/components/schemas/LogPolicy'}
+        notifications: {$ref: '#/components/schemas/GlobalNotificationsPatch'}
+    RestartOperation:
+      type: object
+      required: [operationId, generation, phase]
+      properties:
+        operationId: {type: string, pattern: '^([0-9a-f]{32})?$'}
+        generation: {$ref: '#/components/schemas/Version'}
+        phase: {type: string, description: Guardian restart phase. Empty before any lifecycle phase has been recorded.}
+        error: {type: string}
+    ConfigImport:
+      type: object
+      additionalProperties: false
+      required: [yaml]
+      properties:
+        yaml:
+          type: string
+          minLength: 1
+          description: A single gopm YAML document. Accepts a program list, legacy instance settings, or a bundle with settings and programs and an optional redacted flag.
+        resource:
+          type: string
+          enum: [apps, settings]
+          description: Commit only. Required when the bundle contains both settings and applications.
+        versions:
+          type: object
+          additionalProperties: {$ref: '#/components/schemas/Version'}
+          description: For an application commit, map every imported app ID to its preview version, including unchanged apps.
+        settingsVersion:
+          $ref: '#/components/schemas/Version'
+          description: Required for a settings commit. Use the settings version from preview.
+    ConfigImportResult:
+      type: object
+      required: [apps]
+      properties:
+        apps:
+          type: array
+          items:
+            type: object
+            required: [appId, version, action, config]
+            properties:
+              appId: {type: string}
+              version: {$ref: '#/components/schemas/Version'}
+              action: {type: string, enum: [create, update, unchanged]}
+              config: {$ref: '#/components/schemas/AppConfigView'}
+              error: {type: string}
+        settings: {$ref: '#/components/schemas/Settings'}
+        settingsError: {type: string}
+    NodeID:
+      type: string
+      pattern: '^[a-z0-9][a-z0-9_-]{0,62}$'
+    NodeName:
+      type: string
+      minLength: 1
+      maxLength: 128
+      description: Node name of up to 128 bytes after trimming. Control characters are disallowed.
+    NodeBaseURL:
+      type: string
+      format: uri
+      maxLength: 512
+      description: HTTPS origin without user information, a path other than /, a query, or a fragment.
+    NodeCredential:
+      type: string
+      format: password
+      minLength: 16
+      maxLength: 512
+      pattern: '^[a-zA-Z0-9._~+/-]+=*$'
+      writeOnly: true
+      description: Independent outbound Bearer credential for this node.
+    NodeCreate:
+      type: object
+      additionalProperties: false
+      required: [id, name, baseUrl, credential]
+      properties:
+        id: {$ref: '#/components/schemas/NodeID'}
+        name: {$ref: '#/components/schemas/NodeName'}
+        baseUrl: {$ref: '#/components/schemas/NodeBaseURL'}
+        credential: {$ref: '#/components/schemas/NodeCredential'}
+        version: {$ref: '#/components/schemas/Version', description: Ignored on registration.}
+    NodePatch:
+      type: object
+      additionalProperties: false
+      required: [version]
+      properties:
+        id: {$ref: '#/components/schemas/NodeID', description: If supplied, must match the path ID.}
+        version: {$ref: '#/components/schemas/Version'}
+        name: {$ref: '#/components/schemas/NodeName'}
+        baseUrl: {$ref: '#/components/schemas/NodeBaseURL'}
+        credential: {$ref: '#/components/schemas/NodeCredential'}
+    Node:
+      type: object
+      required: [id, name, baseUrl, version, credentialConfigured]
+      properties:
+        id: {$ref: '#/components/schemas/NodeID'}
+        name: {$ref: '#/components/schemas/NodeName'}
+        baseUrl: {$ref: '#/components/schemas/NodeBaseURL'}
+        version: {$ref: '#/components/schemas/Version'}
+        credentialConfigured: {type: boolean}

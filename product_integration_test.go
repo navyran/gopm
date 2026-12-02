@@ -21,6 +21,13 @@ import (
 	"time"
 )
 
+// Guardian fixtures also exercise explicit legacy Basic authentication.
+const guardianFixtureAuth = "  httpauth:\n    enabled: true\n    compatibility: true\n    username: guardian-fixture\n    password: test-guardian-only\n"
+
+func authenticateGuardianFixture(r *http.Request) {
+	r.SetBasicAuth("guardian-fixture", "test-guardian-only")
+}
+
 // TestProductGuardianLifecycle 运行真正的二进制、HTTP、guardian 和进程组。
 func TestProductGuardianLifecycle(t *testing.T) {
 	if runtime.GOOS == "windows" {
@@ -39,7 +46,7 @@ func TestProductGuardianLifecycle(t *testing.T) {
 	addr := listener.Addr().String()
 	listener.Close()
 	config := filepath.Join(dir, "conf", "config.yml")
-	if err := atomicSave(config, []byte("server:\n  addr: "+addr+"\nclient:\n  server_url: http://"+addr+"\n")); err != nil {
+	if err := atomicSave(config, []byte("server:\n  addr: "+addr+"\n"+guardianFixtureAuth+"client:\n  server_url: http://"+addr+"\n")); err != nil {
 		t.Fatal(err)
 	}
 	logfile, err := os.Create(filepath.Join(dir, "product.log"))
@@ -64,6 +71,7 @@ func TestProductGuardianLifecycle(t *testing.T) {
 			return nil, 0, err
 		}
 		req.Header.Set("Content-Type", "application/json")
+		authenticateGuardianFixture(req)
 		response, err := client.Do(req)
 		if err != nil {
 			return nil, 0, err
@@ -232,6 +240,7 @@ func TestProductGuardianLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	authenticateGuardianFixture(stopRequest)
 	stopClient := &http.Client{Timeout: 20 * time.Second}
 	stopStarted := time.Now()
 	response, err := stopClient.Do(stopRequest)

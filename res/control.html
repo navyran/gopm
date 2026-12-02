@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="referrer" content="no-referrer">
+    <title data-i18n>gopm · Control plane</title>
+    <link rel="stylesheet" href="/res/control.css">
+    <script src="/res/locale.js" defer></script>
+    <script src="/res/control.js" defer></script>
+</head>
+<body>
+    <a class="skip-link" href="#main"><span data-i18n>Skip to content</span></a>
+    <header class="topbar">
+        <a class="brand" href="/manage" aria-label="gopm control plane" data-i18n-aria-label>
+            <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+            <strong>gopm</strong><span class="brand-title"><span data-i18n>Control plane</span></span>
+        </a>
+        <div class="topbar-tools">
+            <label class="language-picker" hidden>
+                <span data-i18n>Language</span>
+                <select id="language-picker">
+                    <option value="system" data-i18n>System language</option>
+                    <option value="zh-CN" lang="zh-CN">简体中文</option>
+                    <option value="en" lang="en">English</option>
+                </select>
+            </label>
+            <div id="identity" class="identity" hidden>
+                <span id="mode" class="badge"></span>
+                <span id="username"></span>
+                <button id="logout" type="button" class="quiet" hidden><span data-i18n>Sign out</span></button>
+            </div>
+        </div>
+    </header>
+    <main id="main" tabindex="-1">
+        <div id="notice" class="notice" role="status" hidden></div>
+        <section id="entry" class="entry panel" aria-labelledby="entry-title" hidden>
+            <h1 id="entry-title"><span data-i18n>Sign in</span></h1>
+            <p id="entry-description" class="muted"></p>
+            <p id="default-credentials" class="muted" hidden><span data-i18n>Default username</span> <code>admin</code> · <span data-i18n>Default password</span> <code>12345678</code></p>
+            <form id="entry-form" class="stack" method="post">
+                <label><span data-i18n>Username</span><input name="username" autocomplete="username" maxlength="128" required></label>
+                <label><span data-i18n>Password</span><input name="password" type="password" autocomplete="current-password" maxlength="512" required></label>
+                <button id="entry-submit" class="primary" type="submit"><span data-i18n>Sign in</span></button>
+            </form>
+        </section>
+        <p id="loading" class="muted"><span data-i18n>Connecting to gopm…</span></p>
+        <div id="workspace" class="workspace" hidden>
+            <nav class="navigation" aria-label="Control plane" data-i18n-aria-label>
+                <a href="#apps" data-page="apps"><span data-i18n>Applications</span></a>
+                <a href="#settings" data-page="settings"><span data-i18n>Instance settings</span></a>
+                <a href="#security" data-page="security"><span data-i18n>Security</span></a>
+                <a href="#keys" data-page="keys"><span data-i18n>API Keys</span></a>
+                <a href="#backup" data-page="backup"><span data-i18n>Import &amp; export</span></a>
+            </nav>
+            <div id="views" class="views">
+                <section id="page-apps" aria-labelledby="apps-title" hidden>
+                    <header class="page-header">
+                        <div><h1 id="apps-title"><span data-i18n>Applications</span></h1><p class="muted"><span data-i18n>Manage registered processes, configuration and output.</span></p></div>
+                        <div class="actions"><button id="refresh-apps" type="button"><span data-i18n>Refresh</span></button><button id="open-app" type="button"><span data-i18n>Open by ID</span></button><button id="new-app" class="primary" type="button"><span data-i18n>Register application</span></button></div>
+                    </header>
+                    <div class="fleet" aria-label="Application status summary" data-i18n-aria-label>
+                        <div><span><span data-i18n>Registered</span></span><strong id="count-apps">—</strong></div>
+                        <div><span><span data-i18n>Running</span></span><strong id="count-running">—</strong></div>
+                        <div><span><span data-i18n>Stopped</span></span><strong id="count-stopped">—</strong></div>
+                        <div><span><span data-i18n>Other states</span></span><strong id="count-other">—</strong></div>
+                    </div>
+                    <div class="sheet panel">
+                        <div id="app-batch-tools" class="bar app-batch-tools" hidden>
+                            <div class="actions">
+                                <label class="checkbox"><input id="select-all-apps" type="checkbox"><span data-i18n>Select all</span></label>
+                                <span id="app-selection-count" class="muted" role="status"></span>
+                                <button id="clear-app-selection" type="button"><span data-i18n>Clear selection</span></button>
+                            </div>
+                            <div class="actions" role="group" aria-label="Batch actions" data-i18n-aria-label>
+                                <button id="batch-start" type="button"><span data-i18n>Batch start</span></button>
+                                <button id="batch-stop" type="button"><span data-i18n>Batch stop</span></button>
+                                <button id="batch-restart" type="button"><span data-i18n>Batch restart</span></button>
+                                <button id="batch-remove" type="button" class="danger"><span data-i18n>Batch remove</span></button>
+                            </div>
+                        </div>
+                        <div id="app-batch-results" class="app-batch-results" role="status" hidden></div>
+                        <div id="app-list"></div>
+                    </div>
+                    <section id="operation-panel" class="panel detail" aria-labelledby="operation-title">
+                        <div class="bar"><h2 id="operation-title"><span data-i18n>Operations &amp; jobs</span></h2><div class="actions"><button id="find-execution" type="button"><span data-i18n>Look up by ID</span></button><button id="refresh-operations" type="button" hidden><span data-i18n>Refresh results</span></button></div></div>
+                        <div id="operations"></div>
+                    </section>
+                </section>
+                <section id="page-settings" aria-labelledby="settings-title" hidden>
+                    <header class="page-header"><div><h1 id="settings-title"><span data-i18n>Instance settings</span></h1><p class="muted"><span data-i18n>Manage the host configuration and defaults for applications.</span></p></div><button id="refresh-settings" type="button"><span data-i18n>Reload settings</span></button></header>
+                    <div id="settings-content"></div>
+                </section>
+                <section id="page-security" aria-labelledby="security-title" hidden>
+                    <header class="page-header"><div><h1 id="security-title"><span data-i18n>Security</span></h1><p class="muted"><span data-i18n>Manage administrator access and browser sessions.</span></p></div></header>
+                    <div id="local-security" class="panel detail" hidden>
+                        <h2><span data-i18n>Set up an administrator</span></h2>
+                        <p><span data-i18n>Local access is open. Set an administrator account to require authentication and enable API Key management.</span></p>
+                        <button id="start-setup" class="primary" type="button"><span data-i18n>Set up administrator</span></button>
+                    </div>
+                    <div id="protected-security" class="cards" hidden>
+                        <section class="panel detail">
+                            <h2><span data-i18n>Administrator credentials</span></h2>
+                            <p class="muted"><span data-i18n>Saving credentials ends all existing sessions and creates a new session for you.</span></p>
+                            <form id="password-form" class="stack" method="post">
+                                <label><span data-i18n>Username</span><input name="username" autocomplete="username" maxlength="128" required></label>
+                                <label><span data-i18n>Current password</span><input name="password" type="password" autocomplete="current-password" maxlength="512" required></label>
+                                <label><span data-i18n>New password</span><input name="newPassword" type="password" autocomplete="new-password" minlength="7" maxlength="512" required></label>
+                                <button class="primary" type="submit"><span data-i18n>Save credentials</span></button>
+                            </form>
+                        </section>
+                        <section class="panel detail">
+                            <h2><span data-i18n>Browser sessions</span></h2>
+                            <p class="muted"><span data-i18n>End every browser session, including this one.</span></p>
+                            <button id="revoke-sessions" type="button" class="danger"><span data-i18n>Revoke all sessions</span></button>
+                        </section>
+                    </div>
+                    <section class="panel detail" aria-labelledby="audit-title">
+                        <div class="bar"><h2 id="audit-title"><span data-i18n>Audit log</span></h2><button id="refresh-audit" type="button"><span data-i18n>Load audit entries</span></button></div>
+                        <div id="audit-entries"></div>
+                    </section>
+                </section>
+                <section id="page-keys" aria-labelledby="keys-title" hidden>
+                    <header class="page-header"><div><h1 id="keys-title"><span data-i18n>API Keys</span></h1><p class="muted"><span data-i18n>Grant API permissions to scripts and services.</span></p></div><button id="new-key" class="primary" type="button" hidden><span data-i18n>Create API Key</span></button></header>
+                    <div id="keys-content" class="sheet panel"></div>
+                </section>
+                <section id="page-backup" aria-labelledby="backup-title" hidden>
+                    <header class="page-header"><div><h1 id="backup-title"><span data-i18n>Import &amp; export</span></h1><p class="muted"><span data-i18n>Preview a YAML import or download a redacted backup.</span></p></div></header>
+                    <div class="cards">
+                        <section class="panel detail">
+                            <h2><span data-i18n>Export configuration</span></h2>
+                            <p class="muted"><span data-i18n>Download the current configuration with sensitive values removed.</span></p>
+                            <button id="export-config" type="button"><span data-i18n>Download YAML</span></button>
+                        </section>
+                        <section class="panel detail">
+                            <h2><span data-i18n>Import configuration</span></h2>
+                            <form id="import-form" class="stack">
+                                <label><span data-i18n>YAML file</span><input id="import-file" type="file" accept=".yaml,.yml,text/yaml,application/yaml"></label>
+                                <label><span data-i18n>YAML contents</span><textarea id="import-yaml" spellcheck="false" rows="8"></textarea></label>
+                                <button type="submit" class="primary"><span data-i18n>Preview import</span></button>
+                            </form>
+                        </section>
+                    </div>
+                    <section id="import-preview" class="panel detail" aria-labelledby="import-title" hidden>
+                        <h2 id="import-title"><span data-i18n>Import preview</span></h2>
+                        <div id="import-results"></div>
+                        <div id="import-actions" class="actions"></div>
+                    </section>
+                </section>
+            </div>
+        </div>
+    </main>
+    <dialog id="app-drawer" class="app-drawer" aria-labelledby="app-detail-title">
+        <header class="app-drawer-header">
+            <div><p id="app-detail-context" class="muted"><span data-i18n>Application</span></p><h2 id="app-detail-title" tabindex="-1"></h2></div>
+            <button id="close-app" type="button" aria-label="Close application details" data-i18n-aria-label><span data-i18n>Close</span> <span aria-hidden="true">×</span></button>
+        </header>
+        <nav id="app-detail-tabs" class="app-detail-tabs" aria-label="Application views" data-i18n-aria-label></nav>
+        <div id="app-detail-notice" class="notice" role="status" hidden></div>
+        <section id="app-details" class="app-drawer-content" aria-labelledby="app-detail-title" hidden></section>
+    </dialog>
+    <dialog id="dialog" aria-labelledby="dialog-title">
+        <div class="bar"><h2 id="dialog-title"></h2><button id="close-dialog" type="button" aria-label="Close dialog" data-i18n-aria-label><span data-i18n>Close</span></button></div>
+        <div id="dialog-notice" class="notice" role="status" hidden></div>
+        <div id="dialog-body"></div>
+    </dialog>
+    <noscript><p class="notice">Enable JavaScript to use the gopm control plane.</p></noscript>
+</body>
+</html>

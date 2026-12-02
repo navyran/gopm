@@ -4,6 +4,10 @@
 
 服务管理器运行 `gopm --conf /absolute/config.yml start-server -f`。此进程是 guardian；它以相同二进制启动 worker，并负责实例锁、控制路径探测和进程归属清理。不要手工设置 `GOPM_WORKER`、`GOPM_GUARDIAN_*`、`GOPM_GENERATION` 或 `GOPM_OPERATION_ID`。
 
+打开 `/manage` 管理应用、实例配置和 API Key。新实例默认监听 `127.0.0.1:11313`。设置管理员后，浏览器通过会话登录，CLI 从 `GOPM_API_KEY` 读取 Bearer Key。为 `gopm shutdown` 和 `gopm shutdown --restart` 分配 `instance:operate`，为应用命令单独分配应用范围。版本化接口规范可从 `/api/v1/openapi` 读取。
+
+忘记管理员密码时，先停止实例，再用 `gopm --conf /absolute/config.yml recover-account --username <username>` 从标准输入接收新密码。正常恢复保留现有 Key 及吊销记录。认证文件丢失或损坏时，显式传入 `--discard-damaged-security` 才能重建，此时原 Key 全部失效。
+
 ## macOS
 
 `com.example.gopm.agent.plist` 适合用户登录后的 LaunchAgent；把 USER_HOME、BINARY、CONFIG、WORKDIR 替换为当前用户的真实绝对路径。无需 root 或 `/var/run`。需要无人登录运行时使用 `com.example.gopm.daemon.plist`，明确指定低权限服务账号、日志目录与配置路径，由管理员审阅后安装。服务环境没有交互式 shell PATH，模板显式给出最小 PATH。

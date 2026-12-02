@@ -6,6 +6,7 @@ var vm = new Vue({
         isConnectionAlive: true,
         log: {
             content: '',
+            encoding: 'utf-8',
             follow: true,
             line_count: 0,
         },
@@ -28,11 +29,11 @@ var vm = new Vue({
                 name = $("#formNewProgram").find("[name=name]").val(),
                 disablechars = "./\\";
             if (!name) {
-                alert("\"" + name + "\" is empty ")
+                alert(gopmLocale.t('Enter a program name.'));
                 return false
             }
             if (disablechars.indexOf(name[0]) != -1) {
-                alert("\"" + name + "\" Can't starts with \".\" \"/\" \"\\\"")
+                alert(gopmLocale.t('Program names cannot start with a dot, slash, or backslash.'));
                 return false
             }
             var slave = $("#newProgram").data("slave");
@@ -160,21 +161,30 @@ var vm = new Vue({
             })
         },
         cmdTail: function (name, slave) {
-            requestUrl = "/ws/logs/" + name;
+            W.logPath = "/ws/logs/" + encodeURIComponent(name);
             if (slave !== undefined && "" !== slave) {
-                requestUrl = "/distributed/" + slave + requestUrl;
+                W.logPath = "/distributed/" + slave + W.logPath;
             }
+            this.log.follow = true;
+            this.reloadLog();
+            $("#modalTailf").modal({show: true, keyboard: true});
+        },
+        reloadLog: function (event) {
+            if (!W.logPath) return;
+            if (event) this.log.encoding = event.target.value;
             var that = this;
-            if (W.wsLog) {
-                W.wsLog.close()
-            }
-            W.wsLog = newWebsocket(requestUrl, {
-                onopen: function (evt) {
-                    that.log.content = "";
-                    that.log.line_count = 0;
-                },
+            var decoder = new TextDecoder(this.log.encoding);
+            var encoder = new TextEncoder();
+            if (W.wsLog) W.wsLog.close();
+            this.log.content = "";
+            this.log.line_count = 0;
+            var connection = newWebsocket(W.logPath + "?format=binary", {
                 onmessage: function (evt) {
-                    that.log.content += evt.data.replace(/\033\[[0-9;]*m/g, "");
+                    if (W.wsLog !== connection) return;
+                    var bytes = typeof evt.data === "string" ? encoder.encode(evt.data) : evt.data;
+                    var text = decoder.decode(bytes, {stream: true}).replace(/\x1b\[[0-9;]*m/g, "");
+                    if (!text) return;
+                    that.log.content += text;
                     that.log.line_count = $.trim(that.log.content).split(/\r\n|\r|\n/).length;
                     if (that.log.follow) {
                         var pre = $(".realtime-log")[0];
@@ -184,16 +194,11 @@ var vm = new Vue({
                     }
                 }
             });
-            this.log.follow = true;
-            $("#modalTailf").modal({
-                show: true,
-                keyboard: true,
-            }).on("hide.bs.modal", function (e) {
-                W.wsLog.close();
-            })
+            connection.binaryType = "arraybuffer";
+            W.wsLog = connection;
         },
         cmdDelete: function (name, slave) {
-            if (!confirm("Confirm delete \"" + name + "\"")) {
+            if (!confirm(gopmLocale.t('Confirm delete "{0}"', name))) {
                 return
             }
             requestUrl = "/api/programs/" + name;
@@ -235,16 +240,13 @@ Vue.filter('colorStatus', function (value) {
     var makeColorText = function (text, color) {
         return "<span class='status' style='background-color:" + color + "'>" + text + "</span>";
     };
-    switch (value) {
-        case "stopping":
-            return makeColorText(value, "#996633");
-        case "running":
-            return makeColorText(value, "green");
-        case "fatal":
-            return makeColorText(value, "red");
-        default:
-            return makeColorText(value, "gray");
-    }
+    const labels = new Map([
+        ['stopping', ['Stopping', '#996633']], ['running', ['Running', 'green']], ['fatal', ['Fatal', 'red']],
+        ['starting', ['Starting', 'gray']], ['stopped', ['Stopped', 'gray']], ['retry wait', ['Retry wait', 'gray']],
+        ['exited', ['Exited', 'gray']],
+    ]);
+    const [text, color] = labels.get(value) || ['Unknown', 'gray'];
+    return makeColorText(gopmLocale.t(text), color);
 });
 
 Vue.directive('disable', function (value) {
@@ -280,12 +282,9 @@ $(function () {
             vm.log.follow = false;
         }
     });
-    $('#modalTailf').on('hidden.bs.modal', function () {
-        // do something…
-        console.log("Hiddeen");
-        if (W.wsLog) {
-            console.log("wsLog closed");
-            W.wsLog.close()
-        }
-    })
+    $('#modalTailf').on('hide.bs.modal', function () {
+        if (W.wsLog) W.wsLog.close();
+        W.wsLog = null;
+        W.logPath = null;
+    });
 });

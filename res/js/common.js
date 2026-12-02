@@ -1,4 +1,14 @@
 /* Javascript */
+gopmLocale.init({hasUnsavedInput: function () {
+    return Boolean(document.querySelector('#newProgram.in, #programEdit.in'));
+}});
+// The legacy page still uses form requests. Get the token before its UI binds
+// mutation handlers so those requests also share the new auth boundary.
+$.ajax({ url: '/api/v1/auth/status', dataType: 'json', async: false }).done(function (auth) {
+    if (auth.csrf) {
+        $.ajaxSetup({ headers: { 'X-CSRF-Token': auth.csrf } });
+    }
+});
 function pathJoin(parts, sep) {
     var separator = sep || '/';
     var replace = new RegExp(separator + '{1,}', 'g');

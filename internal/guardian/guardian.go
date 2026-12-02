@@ -199,9 +199,33 @@ func workerEnv(addr, t string, g uint64, op string, recovery bool) []string {
 	return append(env, "GOPM_WORKER=1", "GOPM_GUARDIAN_ADDR="+addr, "GOPM_GUARDIAN_TOKEN="+t, "GOPM_GENERATION="+strconv.FormatUint(g, 10), "GOPM_OPERATION_ID="+op)
 }
 
+// WithOfflineInstance excludes all guardian worker generations while a local
+// maintenance command updates this instance's persisted state.
+func WithOfflineInstance(config string, maintenance func() error) error {
+	config, err := filepath.Abs(config)
+	if err != nil {
+		return err
+	}
+	unlock, err := instanceLock(config + ".guardian.json.lock")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return maintenance()
+}
+
 // Run holds the instance lock for every generation. A dirty ledger is deliberately
 // fail-closed: Unix cannot safely infer process identity after guardian death.
 func Run(ctx context.Context, config string, p Policy) error {
+	return run(ctx, config, p, false)
+}
+
+// Resume 在持有实例锁后按已有运行快照冷启动；快照缺失或哈希不匹配时由 worker 拒绝恢复。
+func Resume(ctx context.Context, config string, p Policy) error {
+	return run(ctx, config, p, true)
+}
+
+func run(ctx context.Context, config string, p Policy, initialRecovery bool) error {
 	if p.Interval <= 0 || p.Timeout <= 0 || p.CleanupTimeout <= 0 || p.Failures <= 0 || p.MaxRestarts < 0 || p.Window <= 0 || p.Backoff <= 0 || p.StartupGrace < 0 {
 		return errors.New("guardian: invalid policy")
 	}
@@ -252,7 +276,7 @@ func Run(ctx context.Context, config string, p Policy) error {
 	if len(restarts) > 0 && len(restarts) >= p.MaxRestarts {
 		return errors.New("guardian: persistent restart budget exhausted")
 	}
-	recovery := false
+	recovery := initialRecovery
 	for {
 		s.mu.Lock()
 		s.state.Generation++

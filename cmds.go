@@ -14,8 +14,6 @@ import (
 	"strings"
 	"time"
 
-	// "github.com/franela/goreq"
-	"github.com/goji/httpauth"
 	"github.com/urfave/cli"
 )
 
@@ -25,9 +23,7 @@ func postForm(pathname string, data url.Values) (r JSONResponse, err error) {
 		return r, err
 	}
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	if cfg.Server.HttpAuth.Enabled {
-		request.SetBasicAuth(cfg.Server.HttpAuth.User, cfg.Server.HttpAuth.Password)
-	}
+	setClientCredential(request, os.Getenv("GOPM_API_KEY"))
 	resp, err := (&http.Client{Timeout: 40 * time.Second}).Do(request)
 	if err != nil {
 		return r, err
@@ -56,27 +52,27 @@ func postForm(pathname string, data url.Values) (r JSONResponse, err error) {
 
 func actionStartServer(c *cli.Context) error {
 	if c.Bool("foreground") && os.Getenv("GOPM_WORKER") != "1" {
-		return runGuardian(activeConfigPath)
+		return runGuardianWithRecovery(activeConfigPath, c.Bool("resume"))
 	}
-	suv, hdlr, err := newSupervisorHandler()
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	if c.Bool("foreground") {
-		if err = newDistributed(suv, hdlr); err != nil {
-			log.Fatal(err)
-		}
-	}
-
-	auth := cfg.Server.HttpAuth
-	if auth.Enabled {
-		hdlr = httpauth.SimpleBasicAuth(auth.User, auth.Password)(hdlr)
-	}
-	http.Handle("/", hdlr)
-
 	addr := cfg.Server.Addr
 	if c.Bool("foreground") {
+		suv, router, err := newSupervisorHandler()
+		if err != nil {
+			return err
+		}
+		hdlr, err := configureControlServer(suv, router)
+		if err != nil {
+			return err
+		}
+		listener, err := openConfigListener()
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if listener != nil {
+				_ = listener.Close()
+			}
+		}()
 		stopGuardian, err := workerStartGuardian(suv.controlProbe)
 		if err != nil {
 			return err
@@ -86,9 +82,17 @@ func actionStartServer(c *cli.Context) error {
 		if err := suv.AutoStartPrograms(); err != nil {
 			return err
 		}
+		listener, err = finalizeConfigListener(listener)
+		if err != nil {
+			if cleanupErr := suv.Close(); cleanupErr != nil {
+				return cleanupErr
+			}
+			return err
+		}
+		addr = listener.Addr().String()
 		log.Printf("server listen on %v", addr)
-		server := &http.Server{Addr: addr, Handler: nil, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second}
-		err = server.ListenAndServe()
+		server := &http.Server{Addr: addr, Handler: hdlr, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second}
+		err = server.Serve(listener)
 		cleanupErr := suv.Close()
 		if cleanupErr != nil {
 			return cleanupErr
@@ -106,6 +110,9 @@ func actionStartServer(c *cli.Context) error {
 		}
 		defer logFd.Close()
 		cmd := exec.Command(os.Args[0], "--conf", activeConfigPath, "start-server", "-f")
+		if c.Bool("resume") {
+			cmd.Args = append(cmd.Args, "--resume")
+		}
 		cmd.Stdout = logFd
 		cmd.Stderr = logFd
 		err = cmd.Start()
@@ -136,9 +143,7 @@ func clientRequest(method, path string) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	if cfg.Server.HttpAuth.Enabled {
-		request.SetBasicAuth(cfg.Server.HttpAuth.User, cfg.Server.HttpAuth.Password)
-	}
+	setClientCredential(request, os.Getenv("GOPM_API_KEY"))
 	response, err := (&http.Client{Timeout: 40 * time.Second}).Do(request)
 	if err != nil {
 		return nil, err
@@ -151,28 +156,19 @@ func clientRequest(method, path string) (*http.Response, error) {
 }
 
 func actionStatus(c *cli.Context) error {
-	// res, err := goreq.Request{
-	// 	Uri: cfg.Client.ServerURL + "/api/programs",
-	// }.Do()
-	res, err := clientRequest(http.MethodGet, "/api/programs")
+	res, err := clientRequest(http.MethodGet, "/api/v1/apps")
 	if err != nil {
 		return err
 	}
 	defer res.Body.Close()
-	var programs = make([]struct {
-		Program Program `json:"program"`
-		Status  string  `json:"status"`
-	}, 0)
-	// if err := res.Body.FromJsonTo(&programs); err != nil {
-	// 	return err
-	// }
+	var programs []appStatus
 	if err := json.NewDecoder(res.Body).Decode(&programs); err != nil {
 		return err
 	}
 	format := "%-23s\t%-8s\n"
-	fmt.Printf(format, "PROGRAM NAME", "STATUS")
+	fmt.Printf(format, "PROGRAM ID", "STATUS")
 	for _, p := range programs {
-		fmt.Printf(format, p.Program.Name, p.Status)
+		fmt.Printf(format, p.ID, p.Status)
 	}
 	return nil
 }
@@ -236,7 +232,10 @@ func actionShutdown(c *cli.Context) error {
 	}
 	ret, err := postForm(path, nil)
 	if err != nil {
-		log.Fatal(err)
+		return err
+	}
+	if ret.Status != 0 {
+		return fmt.Errorf("shutdown could not complete")
 	}
 	fmt.Println(ret.Value)
 	return nil

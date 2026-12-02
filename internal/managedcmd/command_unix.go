@@ -18,6 +18,11 @@ func newCommand(s string, h OwnershipHooks) *Command {
 	// fd 3 is private to the gate; close it before running the configured shell.
 	return &Command{Cmd: exec.Command("/bin/sh", "-c", `read -r gate <&3 || exit 125; exec 3<&-; exec /bin/sh -c "$1"`, "gopm-gate", s), Hooks: h}
 }
+func newArgvCommand(executable string, args []string, h OwnershipHooks) *Command {
+	argv := []string{"-c", `read -r gate <&3 || exit 125; exec 3<&-; exec "$@"`, "gopm-gate", executable}
+	return &Command{Cmd: exec.Command("/bin/sh", append(argv, args...)...), Hooks: h}
+}
+
 func (c *Command) start() error {
 	r, w, err := os.Pipe()
 	if err != nil {
@@ -90,6 +95,13 @@ func (c *Command) SetUser(name string) error {
 	gid, err := strconv.ParseUint(u.Gid, 10, 32)
 	if err != nil {
 		return err
+	}
+	// 同账号运行继承现有身份和附加组，避免普通用户重复 setgroups 被 Linux 拒绝。
+	if os.Geteuid() != 0 {
+		if uint64(uid) == uint64(os.Geteuid()) && uint64(gid) == uint64(os.Getegid()) {
+			return nil
+		}
+		return errors.New("managedcmd: changing execution user requires root")
 	}
 	groups, err := u.GroupIds()
 	if err != nil {

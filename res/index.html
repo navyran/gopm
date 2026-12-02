@@ -4,7 +4,7 @@
 <head>
     <meta charset="utf-8"/>
     <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
-    <title>Distributed Go Supervisor 1.0</title>
+    <title data-i18n>Distributed Go Supervisor 1.0</title>
     <link rel="shortcut icon" type="image/png" href="/res/images/favicon.ico"/>
     <link rel="stylesheet" type="text/css" href="/res/bootstrap-3.3.5/css/bootstrap.min.css">
     <link rel="stylesheet" type="text/css" href="/res/font-awesome-4.6.3/css/font-awesome.min.css">
@@ -18,14 +18,22 @@
             <div class="navbar-header">
                 <button type="button" class="navbar-toggle collapsed" data-toggle="collapse"
                         data-target="#bs-example-navbar-collapse-2">
-                    <span class="sr-only">Toggle navigation</span>
+                    <span class="sr-only"><span data-i18n>Toggle navigation</span></span>
                     <span class="icon-bar"></span>
                     <span class="icon-bar"></span>
                     <span class="icon-bar"></span>
                 </button>
-                <a class="navbar-brand" href="/">Distributed Go Supervisor 1.0
+                <a class="navbar-brand" href="/manage"><span data-i18n>gopm control plane</span>
                     <small class="user">[[.User]]</small>
                 </a>
+                <label class="navbar-form navbar-left" hidden>
+                    <span class="sr-only" data-i18n>Language</span>
+                    <select id="language-picker" class="form-control">
+                        <option value="system" data-i18n>System language</option>
+                        <option value="zh-CN" lang="zh-CN">简体中文</option>
+                        <option value="en" lang="en">English</option>
+                    </select>
+                </label>
             </div>
             <div class="collapse navbar-collapse" id="bs-example-navbar-collapse-2">
                 <ul class="nav navbar-nav">
@@ -44,7 +52,7 @@
 <div class="container">
     <div class="col-md-12">
         <div class="alert alert-danger" role="alert" v-if="!isConnectionAlive">
-            <strong>Connection lost</strong> try to reconnect after 3s, or <a href="/" class="alert-link">connect immediately</a>
+            <strong data-i18n>Connection lost</strong> <span data-i18n>Reconnecting in 3 seconds, or</span> <a href="/" class="alert-link" data-i18n>connect immediately</a>
         </div>
     </div>
     <!--
@@ -57,19 +65,19 @@
     <div class="col-md-12">
         <div class="panel panel-default">
             <div class="panel-heading">
-                Master
+                <span data-i18n>Master</span>
                 <span class="panel-icon pull-right">
-                    <button class="btn btn-success btn-sm" rel="tooltip"  v-on:click="addNewProgram()" data-original-title="Click to add programs"><i class="fa fa-plus"></i>New Program</button>
+                    <button class="btn btn-success btn-sm" rel="tooltip"  v-on:click="addNewProgram()" data-original-title="Click to add programs" data-i18n-data-original-title><i class="fa fa-plus"></i><span data-i18n>New Program</span></button>
                 </span>
             </div>
             <div class="panel-body">
                 <table class="table table-hover table-bordered">
                     <thead>
                     <tr>
-                        <td>Name</td>
-                        <td>Status</td>
-                        <td>View</td>
-                        <td>Command</td>
+                        <td><span data-i18n>Name</span></td>
+                        <td><span data-i18n>Status</span></td>
+                        <td><span data-i18n>View</span></td>
+                        <td><span data-i18n>Command</span></td>
                     </tr>
                     </thead>
                     <tbody>
@@ -78,29 +86,29 @@
                         <td v-html="p.status | colorStatus"></td>
                         <td>
                             <button class="btn btn-default btn-xs" v-on:click="cmdTail(p.program.name)">
-                                <span class="fa fa-file-text-o"></span> Log
+                                <span class="fa fa-file-text-o"></span> <span data-i18n>Log</span>
                             </button>
                             <a href="/settings/{{p.program.name}}" class="btn btn-default btn-xs">
-                                <span class="fa fa-bar-chart"></span> Profiles
+                                <span class="fa fa-bar-chart"></span> <span data-i18n>Profiles</span>
                             </a>
                             <button class="btn btn-default btn-xs" data-toggle="tooltip" title="{{p.program.command}}">
-                                <span class="glyphicon glyphicon-info-sign"></span> Info
+                                <span class="glyphicon glyphicon-info-sign"></span> <span data-i18n>Info</span>
                             </button>
                         </td>
                         <td>
                             <button v-on:click="cmdStart(p.program.name)" class="btn btn-default btn-xs"
                                     :disabled='["running", "stopping"].indexOf(p.status) != -1'>
-                                <span class="glyphicon glyphicon-play"></span> Start
+                                <span class="glyphicon glyphicon-play"></span> <span data-i18n>Start</span>
                             </button>
                             <button class="btn btn-default btn-xs" v-on:click="cmdStop(p.program.name)"
                                     :disabled="!canStop(p.status)">
-                                <span class="glyphicon glyphicon-stop"></span> Stop
+                                <span class="glyphicon glyphicon-stop"></span> <span data-i18n>Stop</span>
                             </button>
                             <button v-on:click="showEditProgram(p.program)" class="btn btn-default btn-xs">
-                                <span class="glyphicon glyphicon-edit"></span> Edit
+                                <span class="glyphicon glyphicon-edit"></span> <span data-i18n>Edit</span>
                             </button>
                             <button class="btn btn-default btn-xs" v-on:click="cmdDelete(p.program.name)">
-                                <span class="color-red glyphicon glyphicon-trash"></span> Delete
+                                <span class="color-red glyphicon glyphicon-trash"></span> <span data-i18n>Delete</span>
                             </button>
                         </td>
                     </tr>
@@ -113,8 +121,8 @@
                 {{slave}}
                 <span class="panel-icon pull-right">
                     <button class="btn btn-success btn-sm" rel="tooltip"  v-on:click="addNewProgram(slave)"
-                            data-original-title="Click to add programs">
-                        <i class="fa fa-plus"></i>New Program
+                            data-original-title="Click to add programs" data-i18n-data-original-title>
+                        <i class="fa fa-plus"></i><span data-i18n>New Program</span>
                     </button>
                 </span>
             </div>
@@ -122,10 +130,10 @@
                 <table class="table table-hover table-bordered">
                     <thead>
                     <tr>
-                        <td>Name</td>
-                        <td>Status</td>
-                        <td>View</td>
-                        <td>Command</td>
+                        <td><span data-i18n>Name</span></td>
+                        <td><span data-i18n>Status</span></td>
+                        <td><span data-i18n>View</span></td>
+                        <td><span data-i18n>Command</span></td>
                     </tr>
                     </thead>
                     <tbody>
@@ -134,29 +142,29 @@
                         <td v-html="p.status | colorStatus"></td>
                         <td>
                             <button class="btn btn-default btn-xs" v-on:click="cmdTail(p.program.name,slave)">
-                                <span class="fa fa-file-text-o"></span> Log
+                                <span class="fa fa-file-text-o"></span> <span data-i18n>Log</span>
                             </button>
                             <a href="/distributed/{{slave}}/settings/{{p.program.name}}" class="btn btn-default btn-xs">
-                                <span class="fa fa-bar-chart"></span> Profiles
+                                <span class="fa fa-bar-chart"></span> <span data-i18n>Profiles</span>
                             </a>
                             <button class="btn btn-default btn-xs" data-toggle="tooltip" title="{{p.program.command}}">
-                                <span class="glyphicon glyphicon-info-sign"></span> Info
+                                <span class="glyphicon glyphicon-info-sign"></span> <span data-i18n>Info</span>
                             </button>
                         </td>
                         <td>
                             <button v-on:click="cmdStart(p.program.name,slave)" class="btn btn-default btn-xs"
                                     :disabled='["running", "stopping"].indexOf(p.status) != -1'>
-                                <span class="glyphicon glyphicon-play"></span> Start
+                                <span class="glyphicon glyphicon-play"></span> <span data-i18n>Start</span>
                             </button>
                             <button class="btn btn-default btn-xs" v-on:click="cmdStop(p.program.name,slave)"
                                     :disabled="!canStop(p.status)">
-                                <span class="glyphicon glyphicon-stop"></span> Stop
+                                <span class="glyphicon glyphicon-stop"></span> <span data-i18n>Stop</span>
                             </button>
                             <button v-on:click="showEditProgram(p.program,slave)" class="btn btn-default btn-xs">
-                                <span class="glyphicon glyphicon-edit"></span> Edit
+                                <span class="glyphicon glyphicon-edit"></span> <span data-i18n>Edit</span>
                             </button>
                             <button class="btn btn-default btn-xs" v-on:click="cmdDelete(p.program.name,slave)">
-                                <span class="color-red glyphicon glyphicon-trash"></span> Delete
+                                <span class="color-red glyphicon glyphicon-trash"></span> <span data-i18n>Delete</span>
                             </button>
                         </td>
                     </tr>
@@ -168,7 +176,7 @@
     <div class="col-md-12">
         <div id="footer" class="pull-right" style="margin: 2em 1em">
             <div>
-                <a href="https://github.com/navyran/gopm">gopm ([[.Version]])</a> — Go process manager
+                <a href="https://github.com/navyran/gopm">gopm ([[.Version]])</a> — <span data-i18n>Go process manager</span>
             </div>
         </div>
     </div>
@@ -179,45 +187,45 @@
             <div class="modal-content">
                 <form id="formNewProgram" action="" method="post">
                     <div class="modal-header">
-                        <button type="button" class="close" data-dismiss="modal" aria-label="Close">
+                        <button type="button" class="close" data-dismiss="modal" aria-label="Close" data-i18n-aria-label>
                             <span aria-hidden="true">&times;</span>
                         </button>
-                        <h4 class="modal-title">New program</h4>
+                        <h4 class="modal-title"><span data-i18n>New program</span></h4>
                     </div>
                     <div class="modal-body">
                         <div class="form-group">
-                            <label>Name</label>
+                            <label><span data-i18n>Name</span></label>
                             <input type="text" name="name" v-model="program.name" class="form-control"
-                                   placeholder="name (must be unique)" required>
+                                   placeholder="name (must be unique)" required data-i18n-placeholder>
                         </div>
                         <div class="form-group">
-                            <label>Command</label>
+                            <label><span data-i18n>Command</span></label>
                             <input type="text" name="command" class="form-control"
-                                   placeholder="shell command, ex: redis-server --port 6379">
+                                   placeholder="shell command, ex: redis-server --port 6379" data-i18n-placeholder>
                         </div>
                         <div class="form-group">
-                            <label>Directory</label>
-                            <input type="text" name="dir" class="form-control" placeholder="directory, default is /">
+                            <label><span data-i18n>Directory</span></label>
+                            <input type="text" name="dir" class="form-control" placeholder="directory, default is /" data-i18n-placeholder>
                         </div>
                         <div class="form-group">
-                            <label>User</label>
-                            <input type="text" name="user" class="form-control" placeholder="user, optional">
+                            <label><span data-i18n>User</span></label>
+                            <input type="text" name="user" class="form-control" placeholder="user, optional" data-i18n-placeholder>
                         </div>
                         <div class="form-group">
-                            <label>Fail Retries</label>
+                            <label><span data-i18n>Fail Retries</span></label>
                             <input style="max-width: 5em" type="number" name="retries" class="form-control" min="0"
                                    step="1" value="3">
                         </div>
                         <div class="checkbox">
                             <label>
-                                <input name="autostart" type="checkbox"> Auto start
+                                <input name="autostart" type="checkbox"> <span data-i18n>Auto start</span>
                             </label>
                         </div>
                         <!-- <button type="submit" class="btn btn-Wdefault">Submit</button> -->
                     </div>
                     <div class="modal-footer">
-                        <button type="button" class="btn btn-default" data-dismiss="modal">Close</button>
-                        <button type="button" class="btn btn-primary" v-on:click="formNewProgram()">Add program</button>
+                        <button type="button" class="btn btn-default" data-dismiss="modal"><span data-i18n>Close</span></button>
+                        <button type="button" class="btn btn-primary" v-on:click="formNewProgram()"><span data-i18n>Add program</span></button>
                     </div>
                 </form>
             </div>
@@ -229,7 +237,7 @@
             <div class="modal-content">
                 <form v-on:submit.prevent="editProgram">
                     <div class="modal-header">
-                        <button type="button" class="close" data-dismiss="modal" aria-label="Close">
+                        <button type="button" class="close" data-dismiss="modal" aria-label="Close" data-i18n-aria-label>
                             <span aria-hidden="true">&times;</span>
                         </button>
                         <h4 class="modal-title"><span class="glyphicon glyphicon-edit"></span> <span
@@ -237,32 +245,32 @@
                     </div>
                     <div class="modal-body">
                         <div class="form-group">
-                            <label>Command</label>
+                            <label><span data-i18n>Command</span></label>
                             <input type="text" name="command" class="form-control" v-model="edit.program.command">
                         </div>
                         <div class="form-group">
-                            <label>Directory</label>
+                            <label><span data-i18n>Directory</span></label>
                             <input type="text" name="dir" class="form-control" v-model="edit.program.directory">
                         </div>
                         <div class="form-group">
-                            <label>User</label>
+                            <label><span data-i18n>User</span></label>
                             <input type="text" name="user" class="form-control" v-model="edit.program.user">
                         </div>
                         <div class="form-group">
-                            <label>Fail Retries</label>
+                            <label><span data-i18n>Fail Retries</span></label>
                             <input style="max-width: 5em" type="number" name="retries" class="form-control" min="0"
                                    step="1" v-model="edit.program.startRetries">
                         </div>
                         <div class="checkbox">
                             <label>
-                                <input name="autostart" type="checkbox" v-model="edit.program.startAuto"> Auto start
+                                <input name="autostart" type="checkbox" v-model="edit.program.startAuto"> <span data-i18n>Auto start</span>
                             </label>
                         </div>
                         <!-- <button type="submit" class="btn btn-Wdefault">Submit</button> -->
                     </div>
                     <div class="modal-footer">
-                        <button type="button" class="btn btn-default" data-dismiss="modal">Close</button>
-                        <button type="submit" class="btn btn-primary">Update</button>
+                        <button type="button" class="btn btn-default" data-dismiss="modal"><span data-i18n>Close</span></button>
+                        <button type="submit" class="btn btn-primary"><span data-i18n>Update</span></button>
                     </div>
                 </form>
             </div>
@@ -273,17 +281,24 @@
         <div class="modal-dialog modal-lg">
             <div class="modal-content">
                 <div class="modal-header">
-                    <button type="button" class="close" data-dismiss="modal" aria-label="Close">
+                    <button type="button" class="close" data-dismiss="modal" aria-label="Close" data-i18n-aria-label>
                         <span aria-hidden="true">&times;</span>
                     </button>
-                    <h4 class="modal-title">Tail</h4>
+                    <h4 class="modal-title"><span data-i18n>Tail</span></h4>
                 </div>
                 <div class="modal-body">
-                    <p>Line: {{log.line_count}}</p>
-                    <pre v-html="log.content" class="realtime-log"></pre>
+                    <label><span data-i18n>Log encoding</span>
+                        <select v-model="log.encoding" v-on:change="reloadLog">
+                            <option value="utf-8">UTF-8</option>
+                            <option value="gbk">GBK</option>
+                            <option value="gb18030">GB18030</option>
+                        </select>
+                    </label>
+                    <p><span data-i18n>Lines:</span> {{log.line_count}}</p>
+                    <pre v-text="log.content" class="realtime-log"></pre>
                     <div class="checkbox text-right">
                         <label>
-                            <input v-model="log.follow" type="checkbox"> Follow
+                            <input v-model="log.follow" type="checkbox"> <span data-i18n>Follow</span>
                         </label>
                     </div>
                 </div>
@@ -298,6 +313,7 @@
 <script src="/res/js/moment.min.js"></script>
 <script src="/res/js/underscore-min.js"></script>
 <script src="/res/js/vue-1.0.min.js"></script>
+<script src="/res/locale.js"></script>
 <script src="/res/js/common.js"></script>
 <script src="/res/js/index.js"></script>
 </body>

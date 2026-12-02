@@ -38,11 +38,11 @@ func init() {
 	if defaultGopmDir == "" {
 		defaultGopmDir = filepath.Join(UserHomeDir(), ".gopm")
 	}
-	http.Handle("/res/", http.StripPrefix("/res/", http.FileServer(Assets))) // http.StripPrefix("/res/", Assets))
 }
 
 type Supervisor struct {
 	ConfigDir string
+	configAPI *configAPI
 
 	names           []string // order of programs
 	pgMap           map[string]Program
@@ -147,17 +147,29 @@ func (s *Supervisor) addOrUpdateProgram(pg Program) error {
 	if s.isDraining() {
 		return errors.New("server is draining")
 	}
+	return s.saveLegacyProgramLocked(pg)
+}
+
+func (s *Supervisor) saveLegacyProgramLocked(pg Program) error {
 	if err := pg.Check(); err != nil {
 		return err
 	}
 	if err := s.replaceProgram(pg, true); err != nil {
 		return err
 	}
-	if err := s.snapshotIntent(); err != nil {
+	return s.persistLegacyIntentLocked()
+}
+
+// persistLegacyIntentLocked runs after legacy writes publish the effective config.
+func (s *Supervisor) persistLegacyIntentLocked() error {
+	err := s.snapshotIntent()
+	if err != nil {
 		s.failCleanup(err)
-		return err
 	}
-	return nil
+	if s.configAPI != nil {
+		err = errors.Join(err, s.configAPI.reconcileEffective())
+	}
+	return err
 }
 
 // replaceProgram 在 opMu 下调用；落盘成功才对外发布新配置。
@@ -252,11 +264,7 @@ func (s *Supervisor) reloadDB() error {
 	if err := s.loadDBLocked(); err != nil {
 		return err
 	}
-	if err := s.snapshotIntent(); err != nil {
-		s.failCleanup(err)
-		return err
-	}
-	return nil
+	return s.persistLegacyIntentLocked()
 }
 
 func (s *Supervisor) loadDBLocked() error {
@@ -310,11 +318,7 @@ func (s *Supervisor) removeProgram(name string) error {
 	if err := s.deleteProgram(name, true); err != nil {
 		return err
 	}
-	if err := s.snapshotIntent(); err != nil {
-		s.failCleanup(err)
-		return err
-	}
-	return nil
+	return s.persistLegacyIntentLocked()
 }
 func (s *Supervisor) deleteProgram(name string, persist bool) error {
 	if s.programHookBusy(name) {
@@ -416,6 +420,22 @@ func (s *Supervisor) hStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Supervisor) hShutdown(w http.ResponseWriter, r *http.Request) {
+	s.opMu.Lock()
+	if !appWriteAuthorized(w, r) {
+		s.opMu.Unlock()
+		return
+	}
+	s.mu.Lock()
+	restarting := s.draining && (s.restart.Phase == "draining" || s.restart.Phase == "handoff")
+	if !restarting {
+		s.draining = true
+	}
+	s.mu.Unlock()
+	s.opMu.Unlock()
+	if restarting {
+		configError(w, http.StatusConflict, "server restart is in progress")
+		return
+	}
 	if err := s.Close(); err != nil {
 		s.renderJSON(w, JSONResponse{Status: 1, Value: err.Error()})
 		return
@@ -424,10 +444,11 @@ func (s *Supervisor) hShutdown(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		time.Sleep(200 * time.Millisecond)
 		if guardianEnabled() {
+			// Keep the worker alive until the guardian stops and reaps it.
 			if err := workerRequestShutdown(); err != nil {
 				log.Error(err)
-				return
 			}
+			return
 		}
 		os.Exit(0)
 	}()
@@ -522,19 +543,37 @@ func (s *Supervisor) hAddProgram(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Supervisor) hUpdateProgram(w http.ResponseWriter, r *http.Request) {
-	// name := mux.Vars(r)["name"]
+	name := mux.Vars(r)["name"]
 	w.Header().Set("Content-Type", "application/json; charset=UTF-8")
-	pg := Program{}
-	err := json.NewDecoder(r.Body).Decode(&pg)
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, configBodyLimit))
 	if err != nil {
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"status": 1,
-			"error":  err.Error(),
-		})
+		http.Error(w, "invalid program configuration", http.StatusBadRequest)
 		return
 	}
-	err = s.addOrUpdateProgram(pg)
-	if err != nil {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if s.rejectDraining(w) {
+		return
+	}
+	s.mu.RLock()
+	current := s.pgMap[name]
+	s.mu.RUnlock()
+	pg := current
+	pg.Name = name
+	pg.Environ, pg.Jobs = nil, nil
+	if err := json.Unmarshal(data, &pg); err != nil || pg.Name != name {
+		controlJSON(w, http.StatusBadRequest, map[string]any{"status": 1, "error": "invalid program configuration or application ID"})
+		return
+	}
+	// The redacted legacy response contains environ:null and omits Jobs.
+	// Preserve those values when an old client sends that response back.
+	if pg.Environ == nil {
+		pg.Environ = current.Environ
+	}
+	if pg.Jobs == nil {
+		pg.Jobs = current.Jobs
+	}
+	if err = s.saveLegacyProgramLocked(pg); err != nil {
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"status": 2,
 			"error":  err.Error(),
@@ -638,26 +677,13 @@ func (s *Supervisor) hStopProgram(w http.ResponseWriter, r *http.Request) {
 func (s *Supervisor) hWebhook(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	name, category := vars["name"], vars["category"]
-	proc, ok := s.getProcess(name)
-	if !ok {
-		http.Error(w, fmt.Sprintf("proc %s not exist", strconv.Quote(name)), http.StatusForbidden)
-		return
-	}
-	hook := proc.Program.WebHook
-	if category != "github" {
-		http.Error(w, "unknown webhook category", http.StatusBadRequest)
+	if category != "github" && category != "trigger" {
+		http.NotFound(w, r)
 		return
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2<<20))
 	if err != nil {
-		http.Error(w, "invalid webhook body", 400)
-		return
-	}
-	signature, err := hex.DecodeString(strings.TrimPrefix(r.Header.Get("X-Hub-Signature-256"), "sha256="))
-	mac := hmac.New(sha256.New, []byte(hook.Github.Secret))
-	mac.Write(body)
-	if hook.Github.Secret == "" || err != nil || !hmac.Equal(signature, mac.Sum(nil)) {
-		http.Error(w, "invalid webhook signature", http.StatusForbidden)
+		http.Error(w, "invalid webhook body", http.StatusBadRequest)
 		return
 	}
 	s.opMu.Lock()
@@ -665,6 +691,20 @@ func (s *Supervisor) hWebhook(w http.ResponseWriter, r *http.Request) {
 		s.opMu.Unlock()
 		return
 	}
+	proc, ok := s.getProcess(name)
+	if !ok {
+		s.opMu.Unlock()
+		http.Error(w, "webhook not authorized", http.StatusForbidden)
+		return
+	}
+	pg := proc.configuredProgram()
+	hook := pg.WebHook
+	if !hook.isEnabled() || !verifyProgramWebhook(r, hook, category, body) {
+		s.opMu.Unlock()
+		http.Error(w, "webhook not authorized", http.StatusForbidden)
+		return
+	}
+	setAuditActor(w, controlPrincipal{ID: category + ":" + name, Kind: "webhook"}, "")
 	s.mu.RLock()
 	_, busy := s.hookDesired[name]
 	s.mu.RUnlock()
@@ -672,6 +712,15 @@ func (s *Supervisor) hWebhook(w http.ResponseWriter, r *http.Request) {
 		s.opMu.Unlock()
 		http.Error(w, "webhook already running", 409)
 		return
+	}
+	cmd := managedcmd.CommandString(hook.Command)
+	cmd.Dir = pg.Dir
+	if pg.User != "" {
+		if err := cmd.SetUser(pg.User); err != nil {
+			s.opMu.Unlock()
+			http.Error(w, "webhook execution identity unavailable", http.StatusConflict)
+			return
+		}
 	}
 	desired := proc.Desired()
 	if err := s.stopAndWait(name); err != nil {
@@ -699,8 +748,6 @@ func (s *Supervisor) hWebhook(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		defer s.hooks.Done()
 		defer cancel()
-		cmd := managedcmd.CommandString(hook.Command)
-		cmd.Dir = proc.Program.Dir
 		cmd.Stdout = proc.Output
 		cmd.Stderr = proc.Output
 		err := cmd.Start()
@@ -735,15 +782,31 @@ func (s *Supervisor) hWebhook(w http.ResponseWriter, r *http.Request) {
 	io.WriteString(w, "success triggered")
 }
 
+func verifyProgramWebhook(r *http.Request, hook WebHook, category string, body []byte) bool {
+	if category == "trigger" {
+		key := r.Header.Get("X-Gopm-Webhook-Key")
+		return hook.Key != "" && key != "" && hook.allowsEvent(r.Header.Get("X-Gopm-Event")) &&
+			credentialEqual(credentialDigest(key), credentialDigest(hook.Key))
+	}
+	signature, ok := strings.CutPrefix(r.Header.Get("X-Hub-Signature-256"), "sha256=")
+	if !ok || hook.Github.Secret == "" || !hook.allowsEvent(r.Header.Get("X-GitHub-Event")) {
+		return false
+	}
+	decoded, err := hex.DecodeString(signature)
+	mac := hmac.New(sha256.New, []byte(hook.Github.Secret))
+	_, _ = mac.Write(body)
+	return err == nil && hmac.Equal(decoded, mac.Sum(nil))
+}
+
 var upgrader = websocket.Upgrader{}
 
 func (s *Supervisor) wsEvents(w http.ResponseWriter, r *http.Request) {
-	c, err := upgrader.Upgrade(w, r, nil)
+	c, closeStream, err := upgradeControlStream(w, r)
 	if err != nil {
 		log.Print("upgrade:", err)
 		return
 	}
-	defer c.Close()
+	defer closeStream()
 
 	name := fmt.Sprintf("events-%d", time.Now().UnixNano())
 	ch := s.eventB.NewChanString(name)
@@ -784,16 +847,23 @@ func (s *Supervisor) wsLog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	c, err := upgrader.Upgrade(w, r, nil)
+	c, closeStream, err := upgradeControlStream(w, r)
 	if err != nil {
 		log.Print("upgrade:", err)
 		return
 	}
-	defer c.Close()
+	defer closeStream()
 
+	// Keep text frames for existing clients. Browser log viewers can request the original bytes.
+	messageType := websocket.TextMessage
+	if r.URL.Query().Get("format") == "binary" {
+		messageType = websocket.BinaryMessage
+	}
 	key := fmt.Sprintf("log-%d", time.Now().UnixNano())
+	dropped := proc.Output.Dropped()
 	ch := proc.Output.NewChanString(key)
 	defer proc.Output.CloseWriter(key)
+	history := make([]byte, 0, maxEncodedLogSecretBytes-1)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -810,11 +880,18 @@ func (s *Supervisor) wsLog(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case data, ok := <-ch:
-			if !ok {
+			if !ok || proc.Output.Dropped() != dropped {
 				return
 			}
+			secrets, err := s.logSecrets(proc)
+			if err != nil || r.Context().Err() != nil {
+				return
+			}
+			combined := append(history, data...)
+			message := appRedactLog(combined, len(history), len(combined), true, true, secrets)
+			history = append(history[:0], combined[max(0, len(combined)-cap(history)):]...)
 			c.SetWriteDeadline(time.Now().Add(3 * time.Second))
-			if err := c.WriteMessage(websocket.TextMessage, []byte(data)); err != nil {
+			if err := c.WriteMessage(messageType, message); err != nil {
 				return
 			}
 		}
@@ -823,12 +900,12 @@ func (s *Supervisor) wsLog(w http.ResponseWriter, r *http.Request) {
 
 // Performance
 func (s *Supervisor) wsPerf(w http.ResponseWriter, r *http.Request) {
-	c, err := upgrader.Upgrade(w, r, nil)
+	c, closeStream, err := upgradeControlStream(w, r)
 	if err != nil {
 		log.Print("upgrade:", err)
 		return
 	}
-	defer c.Close()
+	defer closeStream()
 
 	name := mux.Vars(r)["name"]
 	proc, ok := s.getProcess(name)
@@ -881,8 +958,8 @@ func (s *Supervisor) catchExitSignal() {
 			if guardianEnabled() {
 				if err := workerRequestShutdown(); err != nil {
 					log.Error(err)
-					return
 				}
+				return
 			}
 			break
 		}

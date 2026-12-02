@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"os/user"
 	"syscall"
 	"unsafe"
 
@@ -20,6 +21,10 @@ func newCommand(s string, h OwnershipHooks) *Command {
 	cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: `cmd.exe /S /C "` + s + `"`}
 	return &Command{Cmd: cmd, Hooks: h}
 }
+func newArgvCommand(executable string, args []string, h OwnershipHooks) *Command {
+	return &Command{Cmd: exec.Command(executable, args...), Hooks: h}
+}
+
 func (c *Command) start() error {
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
@@ -105,6 +110,19 @@ func (c *Command) closePlatform() {
 		c.platform.job = 0
 	}
 }
-func (c *Command) SetUser(string) error {
-	return errors.New("managedcmd: user switching is unsupported on Windows")
+
+// SetUser 仅接受当前 Windows SID 对应的账号名；继承现有令牌，不切换身份，解析失败或其他账号返回错误。
+func (c *Command) SetUser(name string) error {
+	current, err := user.Current()
+	if err != nil {
+		return errors.New("managedcmd: cannot resolve current Windows account")
+	}
+	requested, err := user.Lookup(name)
+	if err != nil {
+		return errors.New("managedcmd: cannot resolve Windows execution account")
+	}
+	if requested.Uid != current.Uid {
+		return errors.New("managedcmd: user switching is unsupported on Windows")
+	}
+	return nil
 }

@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"gopkg.in/yaml.v2"
 	"github.com/gorilla/websocket"
+	"gopkg.in/yaml.v2"
 )
 
 // These tests deliberately do not run in parallel: init has already read
@@ -25,9 +25,14 @@ func regressionServer(t *testing.T) (*Supervisor, *httptest.Server) {
 	t.Helper()
 	oldRoot := defaultGopmDir
 	defaultGopmDir = t.TempDir()
-	oldNotifications := cfg.Notifications
-	cfg.Notifications = Notifications{}
-	t.Cleanup(func() { defaultGopmDir = oldRoot; cfg.Notifications = oldNotifications })
+	oldConfig := liveConfiguration.Load()
+	config := runtimeConfigSnapshot()
+	config.Notifications = Notifications{}
+	publishRuntimeConfig(config)
+	t.Cleanup(func() {
+		defaultGopmDir = oldRoot
+		liveConfiguration.Store(oldConfig)
+	})
 	s, h, err := newSupervisorHandler()
 	if err != nil {
 		t.Fatal(err)
@@ -142,6 +147,64 @@ func TestAPIContractPUTPersistsAndLegacyFields(t *testing.T) {
 	}
 	if status.Status != 0 || status.Value != "server is running" {
 		t.Fatalf("status route changed: %+v", status)
+	}
+}
+
+func TestAPIContractWebsocketRedactsAcrossWrites(t *testing.T) {
+	s, server := regressionServer(t)
+	pg := Program{Name: "split-log", Command: "never-executed-placeholder", Environ: []string{"TOKEN=fixture-secret"}}
+	if err := s.addOrUpdateProgram(pg); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := s.getProcess(pg.Name)
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/ws/logs/"+pg.Name, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	waitRegression(t, func() bool { return p.Output.ListenerCount() == 1 }, "log subscription not registered")
+	for _, part := range []struct{ input, output string }{{"before fixture-", "before ********"}, {"secret after\n", "****** after\n"}} {
+		if _, err := p.Output.Write([]byte(part.input)); err != nil {
+			t.Fatal(err)
+		}
+		if _, data, err := conn.ReadMessage(); err != nil || string(data) != part.output {
+			t.Fatalf("did not redact split WebSocket message: %v", err)
+		}
+	}
+}
+
+func TestAPIContractWebsocketLogBinaryFrames(t *testing.T) {
+	s, server := regressionServer(t)
+	pg := Program{Name: "encoded-log", Command: "never-executed-placeholder", Environ: []string{"TOKEN=fixture-secret", "SYNTHETIC=令牌"}}
+	if err := s.addOrUpdateProgram(pg); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := s.getProcess(pg.Name)
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/ws/logs/"+pg.Name+"?format=binary", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	waitRegression(t, func() bool { return p.Output.ListenerCount() == 1 }, "binary log subscription not registered")
+	for _, part := range []struct{ input, output string }{
+		{"\xd6", "\xd6"},
+		{"\xd0\xce\xc4 fixture-", "\xd0\xce\xc4 ********"},
+		{"secret\n", "******\n"},
+		{"log=\xc1", "log=*"},
+		{"\xee\xc5\xc6\n", "***\n"},
+	} {
+		if _, err := p.Output.Write([]byte(part.input)); err != nil {
+			t.Fatal(err)
+		}
+		if kind, data, err := conn.ReadMessage(); err != nil || kind != websocket.BinaryMessage || string(data) != part.output {
+			t.Fatalf("wrong binary log frame: kind=%d data=%x err=%v", kind, data, err)
+		}
 	}
 }
 

@@ -2,10 +2,8 @@ package main
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -97,22 +95,17 @@ func githubUpdate(skipConfirm bool) error {
 }
 
 func checkServerStatus() error {
-	resp, err := http.Get(cfg.Client.ServerURL + "/api/status")
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get(cfg.Client.ServerURL + "/api/v1/auth/status")
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-	body, err := ioutil.ReadAll(resp.Body)
-	if err != nil {
-		return err
+	var status struct {
+		Protected *bool `json:"protected"`
 	}
-	var ret JSONResponse
-	err = json.Unmarshal(body, &ret)
-	if err != nil {
-		return errors.New("json loads error: " + string(body))
-	}
-	if ret.Status != 0 {
-		return fmt.Errorf("%v", ret.Value)
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&status) != nil || status.Protected == nil {
+		return fmt.Errorf("gopm status unavailable (HTTP %d)", resp.StatusCode)
 	}
 	return nil
 }
@@ -138,6 +131,7 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
+		publishRuntimeConfig(cfg)
 		return nil
 	}
 	app.Authors = []cli.Author{
@@ -162,6 +156,10 @@ func main() {
 					Name:  "foreground, f",
 					Usage: "start in foreground",
 				},
+				cli.BoolFlag{
+					Name:  "resume",
+					Usage: "restore the saved running/stopped state; refuse a missing or mismatched snapshot",
+				},
 				cli.StringFlag{
 					Name:  "conf, c",
 					Usage: "config file",
@@ -185,6 +183,15 @@ func main() {
 			Name:   "stop",
 			Usage:  "Stop program",
 			Action: actionStop,
+		},
+		{
+			Name:  "recover-account",
+			Usage: "Recover the administrator account while the local server is stopped",
+			Flags: []cli.Flag{
+				cli.StringFlag{Name: "username", Usage: "administrator username"},
+				cli.BoolFlag{Name: "discard-damaged-security", Usage: "replace unreadable security state and invalidate its API Keys"},
+			},
+			Action: actionRecoverAccount,
 		},
 		{
 			Name:   "reload",

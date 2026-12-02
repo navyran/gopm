@@ -8,6 +8,14 @@ import (
 
 func guardianEnabled() bool { return guardian.Enabled() }
 func runGuardian(configPath string) error {
+	return runGuardianWithRecovery(configPath, false)
+}
+
+// runGuardianWithRecovery 由显式 --resume 启用快照恢复，普通启动仍沿用 start_auto。
+func runGuardianWithRecovery(configPath string, resume bool) error {
+	if resume {
+		return guardian.Resume(context.Background(), configPath, guardian.DefaultPolicy())
+	}
 	return guardian.Run(context.Background(), configPath, guardian.DefaultPolicy())
 }
 func workerRequestRestart() error { return workerRequestRestartOperation("") }

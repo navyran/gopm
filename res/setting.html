@@ -18,12 +18,20 @@
             <div class="navbar-header">
                 <button type="button" class="navbar-toggle collapsed" data-toggle="collapse"
                         data-target="#bs-example-navbar-collapse-2">
-                    <span class="sr-only">Toggle navigation</span>
+                    <span class="sr-only"><span data-i18n>Toggle navigation</span></span>
                     <span class="icon-bar"></span>
                     <span class="icon-bar"></span>
                     <span class="icon-bar"></span>
                 </button>
-                <a class="navbar-brand" href="/">Go Supervisor</a>
+                <a class="navbar-brand" href="/"><span data-i18n>Go Supervisor</span></a>
+                <label class="navbar-form navbar-left" hidden>
+                    <span class="sr-only" data-i18n>Language</span>
+                    <select id="language-picker" class="form-control">
+                        <option value="system" data-i18n>System language</option>
+                        <option value="zh-CN" lang="zh-CN">简体中文</option>
+                        <option value="en" lang="en">English</option>
+                    </select>
+                </label>
             </div>
             <div class="collapse navbar-collapse" id="bs-example-navbar-collapse-2">
                 <ul class="nav navbar-nav">
@@ -38,12 +46,12 @@
     <div class="col-md-12">
         <h1>{{name}}</h1>
         <p>
-            pid: {{pid}}
-            <br> sub pids: {{childPids.join(',')}}
+            <span data-i18n>PID:</span> {{pid}}
+            <br> <span data-i18n>Child PIDs:</span> {{childPids.join(',')}}
         </p>
         <p>
-            <br> status: running
-            <br> time: 2016/09/07 12:00:00
+            <br> <span data-i18n>Status:</span> <span data-i18n>Running</span>
+            <br> <span data-i18n>Time:</span> 2016/09/07 12:00:00
         </p>
     </div>
     <div class="col-md-12">
@@ -59,6 +67,7 @@
 <script src="/res/bootstrap-3.3.5/js/bootstrap.min.js"></script>
 <script src="/res/js/vue-1.0.min.js"></script>
 <script src="/res/js/echarts.min.js"></script>
+<script src="/res/locale.js"></script>
 <script src="/res/js/common.js"></script>
 <script src="/res/js/settings.js"></script>
 <script type="text/javascript">
@@ -81,7 +90,7 @@
         },
         toolbox: {
             feature: {
-                saveAsImage: {}
+                saveAsImage: {title: gopmLocale.t('Save chart as image')}
             }
         },
         tooltip: {
@@ -97,7 +106,7 @@
             }
         },
         legend: {
-            data: ['Total']
+            data: [gopmLocale.t('Total')]
         },
         xAxis: {
             type: 'time',
@@ -114,7 +123,7 @@
             },
         },
         series: [{
-            name: 'Total',
+            name: gopmLocale.t('Total'),
             type: 'line',
             data: cpuData,
             animation: false,
@@ -136,11 +145,11 @@
     }
     var option = {
         title: {
-            text: 'Memory'
+            text: gopmLocale.t('Memory')
         },
         toolbox: {
             feature: {
-                saveAsImage: {}
+                saveAsImage: {title: gopmLocale.t('Save chart as image')}
             }
         },
         tooltip: {

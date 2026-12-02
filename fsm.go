@@ -12,12 +12,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/axgle/pinyin"
 	"github.com/kennygrant/sanitize"
 	dingtalk "github.com/lunny/dingtalk_webhook"
-	"github.com/natefinch/lumberjack"
 	"github.com/navyran/gopm/internal/log"
 	"github.com/navyran/gopm/internal/managedcmd"
 	"github.com/navyran/gopm/pushover"
@@ -117,12 +117,16 @@ type Program struct {
 	StartRetries int `yaml:"start_retries" json:"startRetries"`
 	// StartSeconds is retained for compatibility. Quick exits consume the same
 	// retry budget, rather than becoming fatal before the first retry.
-	StartSeconds  int `yaml:"start_seconds,omitempty" json:"startSeconds"`
-	StopTimeout   int `yaml:"stop_timeout,omitempty" json:"stopTimeout"`
-	retryCount    int
-	User          string        `yaml:"user,omitempty" json:"user"`
-	Notifications Notifications `yaml:"notifications,omitempty" json:"-"`
-	WebHook       WebHook       `yaml:"webhook,omitempty" json:"-"`
+	StartSeconds     int `yaml:"start_seconds,omitempty" json:"startSeconds"`
+	StopTimeout      int `yaml:"stop_timeout,omitempty" json:"stopTimeout"`
+	retryCount       int
+	User             string        `yaml:"user,omitempty" json:"user"`
+	DisplayName      string        `yaml:"display_name,omitempty" json:"displayName,omitempty"`
+	Log              LogPolicy     `yaml:"log,omitempty" json:"log,omitempty"`
+	NotificationMode string        `yaml:"notification_mode,omitempty" json:"-"`
+	Notifications    Notifications `yaml:"notifications,omitempty" json:"-"`
+	WebHook          WebHook       `yaml:"webhook,omitempty" json:"-"`
+	Jobs             []JobSpec     `yaml:"jobs,omitempty" json:"jobs,omitempty"`
 }
 type Notifications struct {
 	Pushover struct {
@@ -140,8 +144,30 @@ type WebHook struct {
 	Github struct {
 		Secret string `yaml:"secret"`
 	} `yaml:"github"`
-	Command string `yaml:"command"`
-	Timeout int    `yaml:"timeout"`
+	Command string   `yaml:"command"`
+	Timeout int      `yaml:"timeout"`
+	Enabled *bool    `yaml:"enabled,omitempty"`
+	Events  []string `yaml:"events,omitempty"`
+	Key     string   `yaml:"key,omitempty"`
+}
+
+func (hook WebHook) isEnabled() bool {
+	if hook.Enabled != nil {
+		return *hook.Enabled
+	}
+	return hook.Command != "" && hook.Github.Secret != ""
+}
+
+func (hook WebHook) allowsEvent(event string) bool {
+	if len(hook.Events) == 0 {
+		return hook.Enabled == nil
+	}
+	for _, allowed := range hook.Events {
+		if event == allowed {
+			return true
+		}
+	}
+	return false
 }
 
 // Timeouts are seconds, capped at 24 hours; retries are capped at 1000.
@@ -164,9 +190,12 @@ func (p *Program) Check() error {
 			return fmt.Errorf("%s must be between 0 and 86400 seconds", name)
 		}
 	}
-	return nil
+	if err := validateLogPolicy(p.Log); err != nil {
+		return err
+	}
+	return checkJobSpecs(p.Jobs)
 }
-func (p *Program) RunNotification(state FSMState) { p.runNotification(state, cfg) }
+func (p *Program) RunNotification(state FSMState) { p.runNotification(state, runtimeConfigSnapshot()) }
 func (p *Program) runNotification(state FSMState, config Configuration) {
 	host := config.Server.Name
 	if host == "" {
@@ -177,6 +206,16 @@ func (p *Program) runNotification(state FSMState, config Configuration) {
 		msg += " retryCount:" + strconv.Itoa(p.retryCount)
 	}
 	noti := config.Notifications
+	switch p.NotificationMode {
+	case "disabled":
+		return
+	case "override":
+		noti = p.Notifications
+	case "":
+		if p.Notifications.Pushover.ApiKey != "" || len(p.Notifications.Pushover.Users) > 0 || len(p.Notifications.Dingtalk.Groups) > 0 {
+			noti = p.Notifications
+		}
+	}
 	for _, u := range noti.Pushover.Users {
 		if noti.Pushover.ApiKey != "" {
 			if err := pushover.Notify(pushover.Params{Token: noti.Pushover.ApiKey, User: u, Title: "gopm", Message: msg}); err != nil {
@@ -201,6 +240,7 @@ type processCompletion struct {
 type Process struct {
 	*FSM       `json:"-"`
 	Program    `json:"program"`
+	options    atomic.Pointer[Program]
 	cmd        *managedcmd.Command
 	stopAux    *managedcmd.Command       // retained on incomplete helper cleanup; blocks admission
 	Stdout     *QuickLossBroadcastWriter `json:"-"`
@@ -225,14 +265,25 @@ func (p *Process) transition(s FSMState) {
 }
 func (p *Process) MarshalJSON() ([]byte, error) {
 	p.mu.Lock()
-	pg := p.Program
-	pg.Environ = append([]string(nil), p.Environ...)
 	status := p.Status
 	p.mu.Unlock()
+	pg := p.configuredProgram()
+	pg.Environ = nil
+	pg.Jobs = nil
 	return json.Marshal(struct {
 		Program Program `json:"program"`
 		Status  string  `json:"status"`
 	}{pg, status})
+}
+
+// configuredProgram contains the current metadata even when the command is unchanged.
+func (p *Process) configuredProgram() Program {
+	if configured := p.options.Load(); configured != nil {
+		return *configured
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.Program
 }
 func (p *Process) Desired() bool { p.mu.Lock(); defer p.mu.Unlock(); return p.desired }
 func (p *Process) PID() int {
@@ -257,7 +308,8 @@ func (p *Process) buildCommand() (*managedcmd.Command, error) {
 	if err := os.MkdirAll(logDir, 0755); err != nil {
 		return nil, errors.New("create program log directory failed")
 	}
-	out := &lumberjack.Logger{Filename: filepath.Join(logDir, "output.log"), MaxSize: 1024, MaxAge: 14, MaxBackups: 14, LocalTime: true}
+	policy := runtimeConfigSnapshot().Log.withOverrides(p.configuredProgram().Log)
+	out := newPolicyLog(filepath.Join(logDir, "output.log"), policy)
 	p.mu.Lock()
 	p.OutputFile = out
 	p.mu.Unlock()
@@ -622,12 +674,13 @@ func NewProcess(pg Program) *Process {
 		pg.StopTimeout = 3
 	}
 	p := &Process{FSM: NewFSM(Stopped), Program: pg, Status: string(Stopped), Output: NewQuickLossBroadcastWriter(24 * 1024), Stdout: NewQuickLossBroadcastWriter(24 * 1024), Stderr: NewQuickLossBroadcastWriter(24 * 1024)}
-	notificationConfig := cfg
+	p.options.Store(&pg)
 	p.StateChange = func(_, next FSMState) {
+		snapshot := p.configuredProgram()
 		p.mu.Lock()
-		snapshot := p.Program
+		snapshot.retryCount = p.Program.retryCount
 		p.mu.Unlock()
-		snapshot.runNotification(next, notificationConfig)
+		snapshot.RunNotification(next)
 	}
 	return p
 }

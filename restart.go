@@ -212,6 +212,9 @@ func (s *Supervisor) drain(parent context.Context) error {
 	return errors.Join(errs...)
 }
 func restartAuthorized(r *http.Request) bool {
+	if principal := controlIdentity(r); principal.Kind != "" {
+		return principal.Admin
+	}
 	auth := cfg.Server.HttpAuth
 	if auth.Enabled {
 		user, password, ok := r.BasicAuth()
@@ -222,8 +225,8 @@ func restartAuthorized(r *http.Request) bool {
 	return err == nil && net.ParseIP(host).IsLoopback()
 }
 func (s *Supervisor) hRestart(w http.ResponseWriter, r *http.Request) {
-	if !restartAuthorized(r) {
-		http.Error(w, "restart requires authentication or loopback access", http.StatusForbidden)
+	if !restartAuthorized(r) && !controlIdentity(r).allows("instance:operate", "") {
+		http.Error(w, "instance operation access denied", http.StatusForbidden)
 		return
 	}
 	if !guardianEnabled() {
@@ -231,59 +234,88 @@ func (s *Supervisor) hRestart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if appWriteAuthorized(w, r) {
+		s.restartLocked(w, nil)
+	}
+}
+
+func (s *Supervisor) restartLocked(w http.ResponseWriter, listener *Configuration) {
 	s.mu.Lock()
-	if s.restart.ID != "" && s.draining {
+	if s.draining {
 		op := s.restart
 		s.mu.Unlock()
-		s.opMu.Unlock()
-		w.WriteHeader(http.StatusAccepted)
-		json.NewEncoder(w).Encode(op)
-		return
-	}
-	if s.draining {
-		s.mu.Unlock()
-		s.opMu.Unlock()
-		http.Error(w, "server is draining", 503)
+		if listener == nil && op.ID != "" && op.Phase != "restart_failed" {
+			configJSON(w, http.StatusAccepted, op)
+			return
+		}
+		configError(w, http.StatusServiceUnavailable, "server is draining")
 		return
 	}
 	id := make([]byte, 16)
 	if _, err := rand.Read(id); err != nil {
 		s.mu.Unlock()
-		s.opMu.Unlock()
-		http.Error(w, err.Error(), 500)
+		configError(w, http.StatusInternalServerError, "could not allocate restart operation")
 		return
 	}
-	s.restart = RestartOperation{ID: hex.EncodeToString(id), Generation: s.restart.Generation, Phase: "draining"}
+	op := RestartOperation{ID: hex.EncodeToString(id), Generation: s.restart.Generation, Phase: "draining"}
+	if listener != nil {
+		plan := *listener.PendingListen
+		plan.Armed = true
+		plan.OperationID = op.ID
+		listener.PendingListen = &plan
+		if err := s.configAPI.persistSettings(*listener); err != nil {
+			s.mu.Unlock()
+			configError(w, http.StatusInternalServerError, "could not arm listener handoff")
+			return
+		}
+	}
+	s.restart = op
 	s.draining = true
-	op := s.restart
 	s.mu.Unlock()
-	err := s.snapshotIntent()
-	s.opMu.Unlock()
-	if err != nil {
-		s.failCleanup(err)
-		http.Error(w, err.Error(), 500)
+	if err := s.snapshotIntent(); err != nil {
+		s.failRestartLocked(op.ID, err)
+		configError(w, http.StatusInternalServerError, "could not save restart intent")
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusAccepted)
-	json.NewEncoder(w).Encode(op)
-	go func() {
-		if err := s.drain(context.Background()); err != nil {
-			s.failCleanup(err)
-			return
-		}
-		s.mu.Lock()
-		s.restart.Phase = "handoff"
-		s.mu.Unlock()
-		if err := s.persistOperation(); err != nil {
-			s.failCleanup(err)
-			return
-		}
-		// 停止会清除内存运行意图，持久快照保留事务开始时的集合。
-		if err := workerRequestRestartOperation(op.ID); err != nil {
-			s.failCleanup(err)
-		}
-	}()
+	configJSON(w, http.StatusAccepted, op)
+	go s.finishRestart(op.ID)
+}
+
+func (s *Supervisor) finishRestart(id string) {
+	fail := func(err error) {
+		s.opMu.Lock()
+		defer s.opMu.Unlock()
+		s.failRestartLocked(id, err)
+	}
+	if err := s.drain(context.Background()); err != nil {
+		fail(err)
+		return
+	}
+	s.mu.Lock()
+	s.restart.Phase = "handoff"
+	s.mu.Unlock()
+	if err := s.persistOperation(); err != nil {
+		fail(err)
+		return
+	}
+	// The intent snapshot already captures the state before draining.
+	if err := workerRequestRestartOperation(id); err != nil {
+		fail(err)
+	}
+}
+
+func (s *Supervisor) failRestartLocked(id string, err error) {
+	s.failCleanup(err)
+	config := runtimeConfigSnapshot()
+	if s.configAPI == nil || config.PendingListen == nil || config.PendingListen.OperationID != id {
+		return
+	}
+	next := disarmConfigListener(config, "listener handoff failed; previous address retained")
+	if err := s.configAPI.persistSettings(next); err != nil {
+		next.Version = settingsVersion(config) + 1
+		publishRuntimeConfig(next)
+	}
 }
 func (s *Supervisor) hRestartStatus(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()

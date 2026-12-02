@@ -46,11 +46,20 @@ type Command struct {
 	platform platformState
 }
 
-func CommandString(s string) *Command {
+func ownershipHooks() OwnershipHooks {
 	hookMu.RLock()
-	h := defaultHooks
-	hookMu.RUnlock()
-	return newCommand(s, h)
+	defer hookMu.RUnlock()
+	return defaultHooks
+}
+
+func CommandString(s string) *Command {
+	return newCommand(s, ownershipHooks())
+}
+
+// CommandArgv runs an executable with separate arguments and the same
+// guardian registration and process ownership as CommandString.
+func CommandArgv(executable string, args ...string) *Command {
+	return newArgvCommand(executable, args, ownershipHooks())
 }
 func (c *Command) Start() error {
 	c.mu.Lock()
@@ -63,8 +72,9 @@ func (c *Command) Start() error {
 	env := c.Cmd.Environ()
 	c.Env = make([]string, 0, len(env))
 	for _, entry := range env {
-		key := strings.SplitN(entry, "=", 2)[0]
-		if strings.HasPrefix(key, "GOPM_GUARDIAN_") || key == "GOPM_WORKER" || key == "GOPM_GENERATION" || key == "GOPM_OPERATION_ID" || key == "GOPM_RECOVERY" {
+		name, _, _ := strings.Cut(entry, "=")
+		key := strings.ToUpper(name)
+		if strings.HasPrefix(key, "GOPM_GUARDIAN_") || key == "GOPM_WORKER" || key == "GOPM_GENERATION" || key == "GOPM_OPERATION_ID" || key == "GOPM_RECOVERY" || key == "GOPM_API_KEY" {
 			continue
 		}
 		c.Env = append(c.Env, entry)
