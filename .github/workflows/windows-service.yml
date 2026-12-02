@@ -77,6 +77,7 @@ jobs:
           <service>
             <id>$serviceId</id>
             <name>$serviceId</name>
+            <description>Temporary gopm service for GitHub Actions smoke testing.</description>
             <executable>$xmlRoot\gopm.exe</executable>
             <startarguments>--conf &quot;$xmlRoot\config.yml&quot; start-server -f</startarguments>
             <stopexecutable>$xmlShell</stopexecutable>
