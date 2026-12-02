@@ -36,14 +36,20 @@ func configTestLoad(t *testing.T, root string) (*Supervisor, *mux.Router) {
 		ConfigDir: root, pgMap: make(map[string]Program), procMap: make(map[string]*Process),
 		eventB: NewWriteBroadcaster(4 * 1024),
 	}
-	if err := s.loadDB(); err != nil {
-		t.Fatal(err)
-	}
 	t.Cleanup(func() {
 		if err := s.Close(); err != nil {
 			t.Error(err)
 		}
+		for _, p := range s.procs() {
+			if err := p.Close(); err != nil {
+				t.Error(err)
+			}
+		}
+		s.eventB.CloseWriters()
 	})
+	if err := s.loadDB(); err != nil {
+		t.Fatal(err)
+	}
 	r := mux.NewRouter()
 	if err := registerConfigAPI(r, s); err != nil {
 		t.Fatal(err)
