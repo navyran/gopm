@@ -4,10 +4,16 @@ permissions:
   contents: read
 jobs:
   service:
+    name: Service stop (${{ matrix.stop_mode }})
     runs-on: windows-latest
     timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        stop_mode: [authenticated-http, deployment-template]
     env:
       GOTOOLCHAIN: local
+      WINSW_STOP_MODE: ${{ matrix.stop_mode }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -60,10 +66,13 @@ jobs:
             stop_timeout: 1
           '@ | Set-Content -LiteralPath (Join-Path $root 'programs.yml') -Encoding utf8NoBOM
 
-          # The test service uses a test-only stop program to request an authenticated drain.
-          $stopScript = Join-Path $root 'stop-gopm.ps1'
-          $shutdownMarker = Join-Path $root 'shutdown-ack.txt'
-          @'
+          $serviceXml = Join-Path $root "$serviceId.xml"
+          $useHttpStop = $env:WINSW_STOP_MODE -eq 'authenticated-http'
+          if ($useHttpStop) {
+            # Request an authenticated drain from a test-only stop program.
+            $stopScript = Join-Path $root 'stop-gopm.ps1'
+            $shutdownMarker = Join-Path $root 'shutdown-ack.txt'
+            @'
           $ErrorActionPreference = 'Stop'
           $headers = @{ Authorization = "Basic $env:GOPM_SMOKE_AUTH" }
           $reply = Invoke-RestMethod -Uri "$env:GOPM_SMOKE_URL/api/shutdown" -Method Post -Headers $headers -TimeoutSec 45
@@ -71,9 +80,9 @@ jobs:
           Add-Content -LiteralPath (Join-Path $PSScriptRoot 'shutdown-ack.txt') -Value 'accepted'
           '@ | Set-Content -LiteralPath $stopScript -Encoding utf8NoBOM
 
-          $xmlRoot = [Security.SecurityElement]::Escape($root)
-          $xmlShell = [Security.SecurityElement]::Escape((Get-Process -Id $PID).Path)
-          @"
+            $xmlRoot = [Security.SecurityElement]::Escape($root)
+            $xmlShell = [Security.SecurityElement]::Escape((Get-Process -Id $PID).Path)
+            @"
           <service>
             <id>$serviceId</id>
             <name>$serviceId</name>
@@ -89,7 +98,23 @@ jobs:
             <env name="GOPM_SMOKE_AUTH" value="$credentials"/>
             <startmode>Manual</startmode>
           </service>
-          "@ | Set-Content -LiteralPath (Join-Path $root "$serviceId.xml") -Encoding utf8NoBOM
+          "@ | Set-Content -LiteralPath $serviceXml -Encoding utf8NoBOM
+          } else {
+            # Preserve the deployment template's stop and recovery settings.
+            [xml]$template = Get-Content -LiteralPath 'deploy/gopm-service.xml' -Raw
+            $template.SelectSingleNode('/service/id').InnerText = $serviceId
+            $template.SelectSingleNode('/service/name').InnerText = $serviceId
+            $template.SelectSingleNode('/service/executable').InnerText = $binary
+            $arguments = $template.SelectSingleNode('/service/arguments')
+            $arguments.InnerText = $arguments.InnerText.Replace('CONFIG_ABSOLUTE_PATH', $config)
+            $template.SelectSingleNode('/service/workingdirectory').InnerText = $root
+            $template.SelectSingleNode('/service/logpath').InnerText = $root
+            $homeEnv = $template.CreateElement('env')
+            $homeEnv.SetAttribute('name', 'GOPM_HOME_DIR')
+            $homeEnv.SetAttribute('value', $root)
+            $null = $template.DocumentElement.AppendChild($homeEnv)
+            $template.Save($serviceXml)
+          }
 
           try {
             & $wrapper install
@@ -141,9 +166,11 @@ jobs:
               if ($remainingTime -le [TimeSpan]::Zero) { throw "Cycle $cycle exceeded the stop deadline" }
               $service.WaitForStatus('Stopped', $remainingTime)
               if ($stop.Elapsed.TotalSeconds -gt 90) { throw "Cycle $cycle exceeded the stop deadline" }
-              $acknowledgments = @(Get-Content -LiteralPath $shutdownMarker)
-              if ($acknowledgments.Count -ne $cycle -or $acknowledgments[-1] -ne 'accepted') {
-                throw "Cycle $cycle lacked a new gopm shutdown acknowledgment"
+              if ($useHttpStop) {
+                $acknowledgments = @(Get-Content -LiteralPath $shutdownMarker)
+                if ($acknowledgments.Count -ne $cycle -or $acknowledgments[-1] -ne 'accepted') {
+                  throw "Cycle $cycle lacked a new gopm shutdown acknowledgment"
+                }
               }
               foreach ($instance in $instances) {
                 $remaining = Get-Process -Id $instance.Pid -ErrorAction SilentlyContinue
@@ -155,8 +182,15 @@ jobs:
               if ($ledger.dirty -isnot [bool] -or $ledger.dirty -or $ledger.owners) {
                 throw "Cycle $cycle left a dirty guardian ledger or retained owners"
               }
+              if ($diagnostics.generation -ne $cycle -or $ledger.generation -ne $cycle -or $ledger.restarts) {
+                throw "Cycle $cycle unexpectedly changed workers or used the restart budget"
+              }
               Write-Host "Cycle $cycle passed. Stop seconds: $($stop.Elapsed.TotalSeconds.ToString('F3'))."
             }
+          } catch {
+            $wrapperLog = Join-Path $root "$serviceId.wrapper.log"
+            if (Test-Path -LiteralPath $wrapperLog) { Get-Content -LiteralPath $wrapperLog -Tail 35 }
+            throw
           } finally {
             $service = Get-Service -Name $serviceId -ErrorAction SilentlyContinue
             if ($service) {
