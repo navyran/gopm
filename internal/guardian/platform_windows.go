@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"syscall"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 var kernel = syscall.NewLazyDLL("kernel32.dll")
@@ -45,6 +47,27 @@ func instanceLock(path string) (func(), error) {
 	}
 	return func() { syscall.CloseHandle(h) }, nil
 }
+func openExecutableLock(path string, exclusive bool) (*os.File, error) {
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, err
+	}
+	h, err := windows.CreateFile(name, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		return nil, err
+	}
+	mode := uint32(windows.LOCKFILE_FAIL_IMMEDIATELY)
+	if exclusive {
+		mode |= windows.LOCKFILE_EXCLUSIVE_LOCK
+	}
+	// Lock a byte beyond the maximum executable size to keep actual reads unrestricted.
+	if err := windows.LockFileEx(h, mode, 0, 1, 0, &windows.Overlapped{OffsetHigh: 1}); err != nil {
+		windows.CloseHandle(h)
+		return nil, errors.New("gopm executable is in use by a guardian or another upgrade")
+	}
+	return os.NewFile(uintptr(h), path), nil
+}
+
 func startWorker(c *exec.Cmd) (Ownership, error) {
 	job, _, e := createJob.Call(0, 0)
 	if job == 0 {

@@ -78,6 +78,47 @@ paths:
         '401': {description: Authentication required}
         '403': {description: Request origin rejected}
         '416': {description: Invalid or unsatisfiable byte range}
+  /api/v1/update:
+    get:
+      tags: [Instance Lifecycle]
+      operationId: checkForUpdate
+      summary: Check GitHub Releases for a compatible gopm update
+      description: |
+        Requires an administrator session or direct loopback access in local mode.
+        An available update has a newer version, a matching platform archive and a
+        checksum asset. This endpoint only checks for updates. Install using the
+        local `gopm update-self` command after stopping the instances using the executable.
+      security: [{sessionCookie: []}, {}]
+      parameters:
+        - name: channel
+          in: query
+          description: Stable includes only formal releases. Dev also includes prereleases. Defaults to dev for a prerelease installation and stable otherwise.
+          schema: {type: string, enum: [stable, dev]}
+        - name: refresh
+          in: query
+          description: Request a fresh check, subject to a 30-second minimum interval between upstream checks.
+          schema: {type: string, enum: ['1']}
+      responses:
+        '200':
+          description: Update check result
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [currentVersion, channel, status]
+                properties:
+                  currentVersion: {type: string}
+                  channel: {type: string, enum: [stable, dev]}
+                  status:
+                    type: string
+                    enum: [available, up_to_date, no_release, no_package, incompatible_release, unknown_version]
+                  latestVersion: {type: string, description: Version of the update candidate or latest release on the selected channel}
+                  releaseURL: {type: string, format: uri}
+                  asset: {type: string, description: Name of the compatible release archive}
+        '400': {$ref: '#/components/responses/TextBadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/TextForbidden'}
+        '502': {description: GitHub release check failed, content: {text/plain: {schema: {type: string}}}}
   /api/v1/auth/status:
     get:
       tags: [Authentication]

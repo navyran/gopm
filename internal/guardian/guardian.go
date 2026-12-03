@@ -239,6 +239,22 @@ func run(ctx context.Context, config string, p Policy, initialRecovery bool) err
 		return e
 	}
 	defer unlock()
+	exe, e := os.Executable()
+	if e != nil {
+		return e
+	}
+	exe, e = filepath.EvalSymlinks(exe)
+	if e != nil {
+		return e
+	}
+	unlockExecutable, e := lockExecutable(exe, nil, false)
+	if e != nil {
+		return e
+	}
+	defer unlockExecutable()
+	if e := VerifyRunningExecutable(exe); e != nil {
+		return e
+	}
 	s := &server{owners: make(map[int]Ownership), path: path, events: make(chan string, 1)}
 	if b, e := os.ReadFile(path); e == nil {
 		if e = json.Unmarshal(b, &s.state); e != nil {
@@ -263,10 +279,6 @@ func run(ctx context.Context, config string, p Policy, initialRecovery bool) err
 	go hs.Serve(l)
 	ctx, cancel := signal.NotifyContext(ctx, shutdownSignals()...)
 	defer cancel()
-	exe, e := os.Executable()
-	if e != nil {
-		return e
-	}
 	var restarts []time.Time
 	for _, at := range s.state.Restarts {
 		if time.Since(at) < p.Window {

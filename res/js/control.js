@@ -29,6 +29,7 @@ const lifecycleActions = ['start', 'stop', 'restart'];
 const batchButtons = new Map([...lifecycleActions, 'remove'].map(action => [action, byId(`batch-${action}`)]));
 let appView = 0;
 let settingsLoad = 0;
+let updates;
 let keysLoad = 0;
 let importGeneration = 0;
 let importPlan = null;
@@ -289,6 +290,7 @@ function confirmAction(title, text, label, danger = false, items = [], note = ''
 
 async function refreshAuth() {
     auth = await api('/auth/status', {recover: false});
+    if (auth.authenticated && updates && !byId('workspace').hidden) startUpdateCheck();
     return auth;
 }
 
@@ -312,6 +314,8 @@ function clearManagement() {
     executions.clear();
     clearTimeout(executionTimer);
     importPlan = null;
+    updates = undefined;
+    renderUpdate();
     byId('import-form').reset();
     byId('password-form').reset();
     for (const id of ['app-list', 'app-details', 'operations', 'settings-content', 'keys-content', 'import-results', 'audit-entries']) {
@@ -380,20 +384,24 @@ function displayAuth() {
     byId('workspace').hidden = false;
     byId('password-form').elements.username.value = auth.username || '';
     showPage();
+    startUpdateCheck();
 }
 
 async function recoverSession() {
-    if (!sessionRecovery) {
-        sessionRecovery = (async () => {
-            try {
-                await refreshAuth();
-            } catch {
-                auth = {protected: true};
-            }
-            if (!auth.authenticated) displayAuth();
-        })().finally(() => { sessionRecovery = undefined; });
-    }
-    await sessionRecovery;
+    const generation = managementVersion;
+    const session = auth.csrf;
+    if (sessionRecovery?.generation === generation && sessionRecovery.session === session) return sessionRecovery.promise;
+
+    const recovery = {generation, session};
+    sessionRecovery = recovery;
+    recovery.promise = api('/auth/status', {recover: false}).catch(() => ({protected: true})).then(status => {
+        if (generation !== managementVersion || auth.csrf !== session) return;
+        auth = status;
+        if (!auth.authenticated || auth.csrf !== session) displayAuth();
+    }).finally(() => {
+        if (sessionRecovery === recovery) sessionRecovery = undefined;
+    });
+    return recovery.promise;
 }
 
 async function requireRecent() {
@@ -1668,6 +1676,137 @@ byId('new-app').addEventListener('click', event => void perform(event.currentTar
     renderAppConfig();
     byId('app-detail-title').focus({preventScroll: true});
 }));
+
+const updateStatuses = {
+    available: 'An update is available.',
+    up_to_date: 'gopm is up to date on this channel.',
+    no_release: 'No releases are available on this channel.',
+    no_package: 'The latest release has no package for this host.',
+    incompatible_release: 'This release predates guardian and cannot be installed as an update.',
+    unknown_version: 'A release package is available. The installed build has no comparable version.',
+};
+
+function updateReleaseURL(value) {
+    if (typeof value !== 'string') return '';
+    const prefix = '/navyran/gopm/releases/tag/';
+    try {
+        const url = new URL(value);
+        if (url.origin === 'https://github.com' && !url.username && !url.password &&
+            url.pathname.startsWith(prefix) && url.pathname.length > prefix.length) return url.href;
+    } catch {
+        // Leave invalid release links hidden.
+    }
+    return '';
+}
+
+function startUpdateCheck() {
+    if (updates && updates.session === auth.csrf) return;
+    updates = {session: auth.csrf, channel: ''};
+    void checkUpdate('');
+}
+
+function renderUpdate() {
+    const result = updates?.result;
+    const available = result?.status === 'available';
+    const canInstall = available || result?.status === 'unknown_version';
+    const releaseDetails = byId('update-release-details');
+    const releaseLink = byId('update-release-url');
+    const releaseURL = updateReleaseURL(result?.releaseURL);
+    const latest = typeof result?.latestVersion === 'string' ? result.latestVersion : '';
+    const asset = typeof result?.asset === 'string' ? result.asset : '';
+
+    byId('update-current-version').textContent = updates?.currentVersion || '—';
+    byId('update-channel').value = updates?.channel || '';
+    byId('update-refresh').disabled = !updates || Boolean(updates.request);
+    const status = byId('update-status');
+    const resultStatus = result ? t(updateStatuses[result.status]) : '';
+    status.className = updates?.error ? 'notice error' : 'muted';
+    status.textContent = updates?.error || (updates?.request ? t('Checking GitHub for updates…') : resultStatus);
+
+    releaseDetails.replaceChildren();
+    if (latest) releaseDetails.append(labeledValue(t('Latest release'), latest));
+    if (asset) releaseDetails.append(labeledValue(t('Package'), asset));
+    releaseDetails.hidden = !latest && !asset;
+    if (releaseURL) releaseLink.setAttribute('href', releaseURL);
+    else releaseLink.removeAttribute('href');
+    releaseLink.hidden = !releaseURL;
+    byId('update-instructions').hidden = !canInstall;
+    byId('update-actions').hidden = !canInstall && !releaseURL;
+
+    const announcement = available ? t('gopm update available') : '';
+    const noticeText = available && latest ? `${announcement} · ${latest}` : announcement;
+    const notice = byId('update-notice-text');
+    byId('update-notice').hidden = !available;
+    if (notice.textContent !== noticeText) notice.textContent = noticeText;
+}
+
+async function checkUpdate(channel, refresh = false) {
+    const state = updates;
+    const activeSession = () => auth.authenticated && state && state.session === auth.csrf;
+    if (!activeSession() || state.request?.channel === channel) return;
+    const request = {channel};
+    const current = () => activeSession() && updates === state && state.request === request;
+    if (state.channel !== channel) state.result = undefined;
+    state.channel = channel;
+    state.request = request;
+    state.error = '';
+    renderUpdate();
+
+    const query = new URLSearchParams();
+    if (channel) query.set('channel', channel);
+    if (refresh) query.set('refresh', '1');
+    const search = query.toString();
+    const path = search ? `/update?${search}` : '/update';
+    try {
+        const result = await api(path, {recover: false});
+        if (!current()) return;
+        if (typeof result?.currentVersion !== 'string' || !['stable', 'dev'].includes(result.channel) ||
+            (channel && result.channel !== channel) || !Object.hasOwn(updateStatuses, result.status)) {
+            throw new APIError(0);
+        }
+        state.channel = result.channel;
+        state.currentVersion = result.currentVersion;
+        state.result = result;
+    } catch (error) {
+        if (!current()) return;
+        if (error.status === 401) await recoverSession();
+        if (!current()) return;
+        state.error = error.status === 429 ? statusMessages[429] : t('Could not check GitHub for updates. Try again.');
+    } finally {
+        if (current()) {
+            state.request = undefined;
+            renderUpdate();
+        }
+    }
+}
+
+function showUpgradeInstructions() {
+    const result = updates?.result;
+    if (result?.status !== 'available' && result?.status !== 'unknown_version') return;
+    const unversioned = result.status === 'unknown_version';
+    return showDialog(t('Upgrade instructions'), () => {
+        const content = element('div', null, 'stack');
+        if (unversioned) content.append(element('p', t(updateStatuses.unknown_version)));
+        content.append(
+            element('p', t('Stop all gopm instances using this executable and stop the jobs in any service manager that could restart them.')),
+            element('p', t('On the host, run the command with that same gopm executable. Replace <main-config-path> with the path to the main configuration file.')),
+            element('pre', `gopm --conf <main-config-path> update-self --channel ${result.channel}${unversioned ? ' --allow-unversioned' : ''}`),
+            element('p', t('When the upgrade succeeds, restart gopm yourself or start it through your service manager.')),
+        );
+        return content;
+    });
+}
+
+byId('update-channel').addEventListener('change', event => {
+    const channel = event.currentTarget.value;
+    if (channel === 'stable' || channel === 'dev') void checkUpdate(channel);
+});
+byId('update-refresh').addEventListener('click', () => {
+    if (!byId('update-refresh').disabled) void checkUpdate(updates.channel, true);
+});
+for (const id of ['update-instructions', 'update-notice-instructions']) {
+    byId(id).addEventListener('click', () => void showUpgradeInstructions());
+}
 
 async function loadSettings() {
     const generation = ++settingsLoad;

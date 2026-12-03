@@ -7,8 +7,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"runtime"
-	"strings"
 	"time"
 
 	"github.com/navyran/gopm/internal/log"
@@ -22,77 +20,6 @@ var (
 	cfg              Configuration
 	activeConfigPath string
 )
-
-type TagInfo struct {
-	Version   string `json:"tag_name"`
-	Body      string `json:"body"`
-	CreatedAt string `json:"created_at"`
-}
-
-func githubLatestVersion(repo, name string) (tag TagInfo, err error) {
-	githubURL := fmt.Sprintf("https://api.github.com/repos/%s/%s/releases/latest", repo, name)
-	request, err := http.NewRequest(http.MethodGet, githubURL, nil)
-	if err != nil {
-		return tag, err
-	}
-	if token := os.Getenv("GITHUB_TOKEN"); token != "" {
-		request.Header.Set("Authorization", "Bearer "+token)
-	}
-	response, err := (&http.Client{Timeout: 10 * time.Second}).Do(request)
-	if err != nil {
-		return tag, err
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return tag, fmt.Errorf("release query: HTTP %d", response.StatusCode)
-	}
-	err = json.NewDecoder(io.LimitReader(response.Body, 2<<20)).Decode(&tag)
-	return tag, err
-}
-
-func githubUpdate(skipConfirm bool) error {
-	repo, name := "navyran", "gopm"
-	tag, err := githubLatestVersion(repo, name)
-	if err != nil {
-		fmt.Println("Update failed:", err)
-		return err
-	}
-	if tag.Version == version {
-		fmt.Println("No update available, already at the latest version!")
-		return nil
-	}
-
-	fmt.Println("New version available -- ", tag.Version)
-	fmt.Print(tag.Body)
-
-	if !skipConfirm {
-		if !askForConfirmation("Would you like to update [Y/n]? ", true) {
-			return nil
-		}
-	}
-	fmt.Printf("New version available: %s downloading ... \n", tag.Version)
-	// // fetch the update and apply it
-	// err = resp.Apply()
-	// if err != nil {
-	// 	return err
-	// }
-	cleanVersion := tag.Version
-	if strings.HasPrefix(cleanVersion, "v") {
-		cleanVersion = cleanVersion[1:]
-	}
-	osArch := runtime.GOOS + "_" + runtime.GOARCH
-
-	downloadURL := StringFormat("https://github.com/{repo}/{name}/releases/download/{tag}/{name}_{version}_{os_arch}.tar.gz", map[string]interface{}{
-		"repo":    repo,
-		"name":    name,
-		"tag":     tag.Version,
-		"version": cleanVersion,
-		"os_arch": osArch,
-	})
-	fmt.Println("Not finished yet. download from:", downloadURL)
-	// fmt.Printf("Updated to new version: %s!\n", tag.Version)
-	return nil
-}
 
 func checkServerStatus() error {
 	client := &http.Client{Timeout: 3 * time.Second}
@@ -126,6 +53,9 @@ func main() {
 		activeConfigPath, err = filepath.Abs(cfgPath)
 		if err != nil {
 			return err
+		}
+		if c.Args().First() == "update-self" {
+			return nil
 		}
 		cfg, err = readConf(activeConfigPath)
 		if err != nil {
@@ -226,7 +156,15 @@ func main() {
 				},
 				cli.BoolFlag{
 					Name:  "yes, y",
-					Usage: "Do not promote to confirm",
+					Usage: "Install without prompting for confirmation",
+				},
+				cli.BoolFlag{
+					Name:  "check",
+					Usage: "Check for a compatible release without installing it",
+				},
+				cli.BoolFlag{
+					Name:  "allow-unversioned",
+					Usage: "Allow installation over a build without a comparable release version",
 				},
 			},
 			Action: actionUpdateSelf,

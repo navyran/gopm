@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"path/filepath"
@@ -78,6 +79,10 @@ func configureControlServer(suv *Supervisor, handler http.Handler) (http.Handler
 	if err := registerNodeAPI(router, suv); err != nil {
 		return nil, err
 	}
+	updates := &updateChecker{query: func(ctx context.Context) ([]githubRelease, error) {
+		return queryUpdateReleases(ctx, newUpdateClient())
+	}}
+	router.HandleFunc("/api/v1/update", updates.serveHTTP).Methods(http.MethodGet)
 	router.HandleFunc("/api/v1/openapi", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
 		http.ServeFileFS(w, r, embeddedAssets, "res/openapi.yaml")

@@ -111,6 +111,7 @@ td .muted { display: block; font-size: .8rem; }
 .item-meta { display: flex; flex-wrap: wrap; gap: .25rem 1rem; color: var(--muted); font-size: .86rem; overflow-wrap: anywhere; }
 .notice { background: #e5f5f3; border: 1px solid #92c9c3; border-left: .25rem solid var(--accent); padding: .65rem .85rem; border-radius: .35rem; margin-bottom: 1rem; overflow-wrap: anywhere; }
 .notice.error { color: var(--danger); background: #fff1ee; border-color: #d2a09a; border-left-color: var(--danger); }
+.update-controls { align-items: flex-end; }
 fieldset { min-width: 0; border: 1px solid var(--line); border-radius: .35rem; padding: .65rem .8rem .8rem; margin: 0; }
 legend { padding: 0 .28rem; font-size: .9rem; font-weight: 650; }
 .check-list { display: flex; flex-wrap: wrap; gap: .65rem 1rem; }

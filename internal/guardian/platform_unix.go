@@ -20,6 +20,22 @@ func instanceLock(path string) (func(), error) {
 	}
 	return func() { f.Close() }, nil
 }
+func openExecutableLock(path string, exclusive bool) (*os.File, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	mode := syscall.LOCK_SH
+	if exclusive {
+		mode = syscall.LOCK_EX
+	}
+	if err := syscall.Flock(int(file.Fd()), mode|syscall.LOCK_NB); err != nil {
+		file.Close()
+		return nil, errors.New("gopm executable is in use by a guardian or another upgrade")
+	}
+	return file, nil
+}
+
 func startWorker(c *exec.Cmd) (Ownership, error) {
 	if len(c.ExtraFiles) != 0 {
 		return Ownership{}, errors.New("guardian: worker gate requires fd 3")

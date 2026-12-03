@@ -54,6 +54,10 @@
                 <a href="#backup" data-page="backup"><span data-i18n>Import &amp; export</span></a>
             </nav>
             <div id="views" class="views">
+                <div id="update-notice" class="notice bar" hidden>
+                    <span id="update-notice-text" role="status"></span>
+                    <button id="update-notice-instructions" type="button"><span data-i18n>Upgrade instructions</span></button>
+                </div>
                 <section id="page-apps" aria-labelledby="apps-title" hidden>
                     <header class="page-header">
                         <div><h1 id="apps-title"><span data-i18n>Applications</span></h1><p class="muted"><span data-i18n>Manage registered processes, configuration and output.</span></p></div>
@@ -89,6 +93,27 @@
                 </section>
                 <section id="page-settings" aria-labelledby="settings-title" hidden>
                     <header class="page-header"><div><h1 id="settings-title"><span data-i18n>Instance settings</span></h1><p class="muted"><span data-i18n>Manage the host configuration and defaults for applications.</span></p></div><button id="refresh-settings" type="button"><span data-i18n>Reload settings</span></button></header>
+                    <section class="panel detail" aria-labelledby="update-title">
+                        <h2 id="update-title"><span data-i18n>gopm updates</span></h2>
+                        <div class="item-meta"><span data-i18n>Installed version</span> <code id="update-current-version">—</code></div>
+                        <div class="actions update-controls">
+                            <label>
+                                <span data-i18n>Update channel</span>
+                                <select id="update-channel">
+                                    <option value="" disabled hidden selected data-i18n>Automatic</option>
+                                    <option value="stable" data-i18n>Stable</option>
+                                    <option value="dev" data-i18n>Pre-release</option>
+                                </select>
+                            </label>
+                            <button id="update-refresh" type="button"><span data-i18n>Check for updates</span></button>
+                        </div>
+                        <p id="update-status" role="status"></p>
+                        <div id="update-release-details" class="item-meta" hidden></div>
+                        <div id="update-actions" class="actions" hidden>
+                            <a id="update-release-url" target="_blank" rel="noopener noreferrer" hidden><span data-i18n>View release on GitHub</span></a>
+                            <button id="update-instructions" type="button" hidden><span data-i18n>Upgrade instructions</span></button>
+                        </div>
+                    </section>
                     <div id="settings-content"></div>
                 </section>
                 <section id="page-security" aria-labelledby="security-title" hidden>
