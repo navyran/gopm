@@ -164,9 +164,20 @@ func appPlatformCapabilities() appCapabilities {
 
 func appCanSwitchUser() bool { return os.Geteuid() == 0 }
 
+func appJobIdentityAvailable(pg Program) bool {
+	if pg.User == "" {
+		return true
+	}
+	if runtime.GOOS == "windows" {
+		// SetUser checks whether the requested SID matches GoPM's current token.
+		return managedcmd.CommandString(pg.Command).SetUser(pg.User) == nil
+	}
+	return appCanSwitchUser()
+}
+
 func appEnabledPresets(pg Program) []appPreset {
 	presets := make([]appPreset, 0)
-	if pg.User != "" && !appCanSwitchUser() || checkJobSpecs(pg.Jobs) != nil {
+	if len(pg.Jobs) == 0 || checkJobSpecs(pg.Jobs) != nil || !appJobIdentityAvailable(pg) {
 		return presets
 	}
 	for _, spec := range pg.Jobs {
@@ -230,7 +241,7 @@ func (a *appAPI) submitJob(w http.ResponseWriter, r *http.Request) {
 		appAPIFail(w, http.StatusNotFound, "job preset not found")
 		return
 	}
-	if pg.User != "" && !appCanSwitchUser() {
+	if !appJobIdentityAvailable(pg) {
 		appAPIFail(w, http.StatusConflict, "configured execution identity is unavailable")
 		return
 	}

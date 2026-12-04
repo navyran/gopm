@@ -1,182 +1,68 @@
-# gopm
-Go process manager with a web control interface.
+# GoPM
 
-[中文README](README_ZH.md) 不是很全，能看懂英文的还是尽量看英文
+[简体中文](README_ZH.md)
 
-## current is in beta
-Process management writtern by golang, inspired by python-supervisor
+GoPM supervises long-running processes on Linux, macOS and Windows. Use its web console to manage applications and inspect logs, or use the CLI and versioned HTTP API to automate operations.
 
-## So why write another supervisor?
-I have been using python-supervisor for many years and there are something uncomfortable feelings.
+- Start, stop and restart applications. Inspect historical and live application logs.
+- Save configuration drafts, apply changes and roll back to earlier versions. Preview configuration imports and export redacted YAML.
+- Register job presets with fixed executables and typed parameters. Use scoped API keys to control which applications and operations an automation can access.
+- Run GoPM under a service manager. Its guardian supervises the worker and cleans up managed processes during shutdown or restart.
 
-1. Log can't contains ANSI color chars
-1. The configuration file can add on the web, often forgot some settings.
-1. `supervisorctl reload` will cause supervisord restarted
-1. Hard to set status change to fatal notifications.
-1. No process performance monitor page.
-1. Program starts with no common environ, eg, missing HOME and USER variable
-1. Kill process default is not group kill which make sub process still running.
-1. More... will added when I think of it.
+## Install
 
-## Features
+Download and unpack the archive for your operating system and architecture from [GitHub Releases](https://github.com/navyran/gopm/releases). Put `gopm` or `gopm.exe` on your `PATH`.
 
-* [x] Web control page
-	
-  * [x] Start, Stop, Tail, Reload
-  * [x] Realtime log
-	* [x] Add program support
-	* [x] Edit support
-	* [x] Delete support
-	* [x] Memory and CPU monitor
-	* [ ] Path auto complete <https://github.com/twitter/typeahead.js>
+To build from a checkout, use Go 1.27.4 as declared in [go.mod](go.mod). The web assets are embedded in the binary.
 
-* [x] HTTP Basic auth
-* [x] Github webhook
-* [ ] Single log page, include search support
-* [ ] 中文文档
-
-## Requirements
-Go version at least `1.6+`
-
-## Installation
-### Binaries
-The fastest way is run with. Default install location is `/usr/local/bin`, change env-var `BINDIR` will also change install location.
-
-```
-curl https://raw.githubusercontent.com/navyran/gopm/master/get.sh | bash
-```
-
-Or just download binaries
-
-<https://github.com/navyran/gopm/releases>
-
-Thanks to [goreleaser](https://github.com/goreleaser/goreleaser) which makes publish binaries automaticly.
-
-### Build from source
 ```sh
-go get -d github.com/navyran/gopm
-cd $GOPATH/src/github.com/navyran/gopm
-go generate # package html resources into go
-go build -tags vfs
+go build -o gopm .
 ```
+
+On Windows, use `go build -o gopm.exe .`.
 
 ## Quick start
-After you installed gopm, the first thing is to start server.
+
+1. Run `gopm start-server -f` to start GoPM in the foreground.
+2. On the GoPM host, open the [login page](http://127.0.0.1:11313/login). On a fresh instance, sign in as `admin` with the initial password shown there, then change it under **Security**.
+3. In the [management console](http://127.0.0.1:11313/manage), open **Applications → Register application**. Enter an application ID, a start command and its working directory. Choose a command that stays in the foreground.
+4. Start the application and open its logs in the console to verify that it is running.
+
+For a local test with Python 3 installed, register an app named `demo` with `python3 -m http.server --bind 127.0.0.1 8000` as its start command. On Windows with the Python launcher, use `py -3 -m http.server --bind 127.0.0.1 8000`. Set the working directory to a folder containing only test files.
+
+For CLI access, create an API key in the console and provide it through the `GOPM_API_KEY` environment variable. Give the key `apps:read` to list its assigned apps and `apps:operate` to start and stop them.
 
 ```sh
-gopm start-server
+gopm status
+gopm start demo
+gopm stop demo
 ```
-
-Basic operations
-
-```sh
-$ gopm status
-PROGRAM NAME            STATUS
-test                    running
-test_again              stopped
-
-$ gopm stop test
-$ gopm start test
-```
-
-Open web <http://localhost:11313> to see the manager page. And follow the gif to add a program to gopm.
-
-
-Historical upstream demo:
-
-![Historical upstream demo](docs/gosuv.gif)
 
 ## Configuration
-Default config file stored in directory `$HOME/.gopm/`, Set env-var `GOPM_HOME_DIR` can change config file store directory.
 
-- file `programs.yml` contains all program settings.
-- file `config.yml` contains server config
+The default GoPM home is `.gopm` in the operating-system account's home directory. Set `GOPM_HOME_DIR` to use a different GoPM home.
 
-File `config.yml` can be generated by `gopm conftest`
+| Path relative to the GoPM home | Contents |
+| --- | --- |
+| `conf/config.yml` | Instance settings, including the listen address and CLI server URL |
+| `conf/programs.yml` | Applied application definitions |
+| `conf/security.json` | Administrator and API key state |
+| `log/` | Application logs |
 
-Example config.yaml
+`gopm --conf /absolute/path/config.yml start-server -f` selects a different instance configuration. GoPM reads `programs.yml` next to that file and keeps application logs under the GoPM home. Use the same `--conf` path for CLI commands targeting that instance.
 
-```
-server:
-  httpauth:
-    enabled: true
-    username: admin
-    password: admin
-  addr: :8083
-  name: 10.10.99.177
-  master: ""
-notifications:
-  dingtalk:
-    groups:
-    - secret: c1b8032******************aa736a
-      mobile:
-      - "153********"
-client:
-  server_url: http://admin:admin@localhost:8083
-```
+New instances listen on `127.0.0.1:11313`. When choosing a different address or port, set both `server.addr` and the URL used by the CLI, `client.server_url`. For service setup, remote access and account recovery, see the [deployment guide](deploy/README.md).
 
-master 的支持来自  https://github.com/ihaiker/distributed-gosuv
-Logs can be found in `$HOME/.gopm/log/`
+On Windows, leave an application's `user` empty to inherit the GoPM process account. An explicit `user` must resolve to that same Windows account. Give it access to the application's working directory and any credentials the command needs, such as Git credentials.
 
-Edit config file(default located in `$HOME/.gopm/programs.yml`) and run `gopm reload` will take effect immediately.
+## API and operations
 
-## Design
-HTTP is follow the RESTFul guide.
+- **Management API.** Read the [OpenAPI spec](res/openapi.yaml) or fetch `GET /api/v1/openapi` from a running instance. The spec documents application lifecycle, logs, configuration, job execution and remote node routes.
+- **Job presets.** Submit a registered preset to `POST /api/v1/apps/{id}/jobs` with a key that has `jobs:run` for the app. Follow the `Location` header to check the result after `202 Accepted`.
+- **Instance operations.** `gopm shutdown` stops the instance. `gopm shutdown --restart` requests a managed restart. Both require an API key with `instance:operate`. Use `gopm update-self --check` to check for an update. The [deployment guide](deploy/README.md) covers service templates, installation of updates and rollback.
 
-Get or Update program
+## Development and license
 
-`<GET|PUT> /api/programs/:name`
+Run `go test ./...` to test the project. See the [CI workflow](.github/workflows/ci.yml) for the platform matrix.
 
-Add new program
-
-`POST /api/programs`
-
-Del program
-
-`DELETE /api/programs/:name`
-
-## State
-Only 4 states. [ref](http://supervisord.org/subprocess.html#process-states)
-
-![states](docs/states.png)
-
-## Notification
-Configuration example
-
-```yaml
-- demo-program:
-  command: ...
-  notifications:
-    pushover:
-      api_key: [token]
-      users:
-      - [user1]
-      - [user2]
-```
-
-Now only support [pushover](https://pushover.net/api), and only status change to fatal will get notified.
-
-## Integrate with github (todo)
-This is feature that will helps update your deployment environment once your updated in the github.
-
-This part is set in the `programs.yml`, take look the example
-
-```yml
-- demo-program:
-  command: python app.py
-  directory: /opt/demo
-  webhook:
-    github:
-      secret: 123456
-      command: git pull origin master
-```
-
-## Alternative
-- Go implementation of supervisor <https://github.com/ochinchina/supervisord>
-
-## Acknowledgments
-
-Based on [codeskyblue/gosuv](https://github.com/codeskyblue/gosuv), originally written by codeskyblue, with distributed management contributions from [ihaiker/distributed-gosuv](https://github.com/ihaiker/distributed-gosuv).
-
-## LICENSE
-[MIT](LICENSE)
+GoPM is based on [codeskyblue/gosuv](https://github.com/codeskyblue/gosuv), with distributed management contributions from [ihaiker/distributed-gosuv](https://github.com/ihaiker/distributed-gosuv). It is licensed under the [MIT License](LICENSE).
