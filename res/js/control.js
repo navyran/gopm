@@ -11,6 +11,15 @@ const lines = value => value.split(/\r?\n/).map(line => line.trim()).filter(Bool
 const capitalized = value => value ? value[0].toUpperCase() + value.slice(1) : 'Unknown';
 const displayEnum = value => t(capitalized(value?.replaceAll('_', ' ')));
 const pages = new Set(['apps', 'processes', 'ports', 'settings', 'security', 'keys', 'backup']);
+const pageSections = {
+    apps: ['registry', 'activity'],
+    settings: ['general', 'network', 'logging', 'notifications', 'updates'],
+    security: ['account', 'sessions', 'audit'],
+    backup: ['import', 'export'],
+};
+const settingsGroups = ['general', 'network', 'logging', 'notifications'];
+const settingsFormTarget = group => byId(`settings-${group}-form`);
+const hasSettingsDraft = () => settingsGroups.some(group => settingsFormTarget(group).firstElementChild?.dataset.edited);
 const scopes = ['apps:read', 'apps:operate', 'logs:read', 'apps:configure', 'apps:register', 'jobs:run', 'instance:operate'];
 const terminalStates = new Set(['succeeded', 'failed', 'interrupted', 'cancelled', 'canceled', 'timed_out']);
 const statusClasses = {
@@ -29,6 +38,7 @@ const lifecycleActions = ['start', 'stop', 'restart'];
 const batchButtons = new Map([...lifecycleActions, 'remove'].map(action => [action, byId(`batch-${action}`)]));
 let appView = 0;
 let settingsLoad = 0;
+let settingsData;
 let updates;
 let keysLoad = 0;
 let importGeneration = 0;
@@ -316,8 +326,9 @@ function clearManagement() {
     appsLoad++;
     appView++;
     settingsLoad++;
+    settingsData = undefined;
+    page = '';
     keysLoad++;
-    importGeneration++;
     clearHostViews();
     appList = [];
     appActionPending = false;
@@ -334,10 +345,10 @@ function clearManagement() {
     renderUpdate();
     byId('import-form').reset();
     byId('password-form').reset();
-    for (const id of ['app-list', 'app-details', 'operations', 'settings-content', 'keys-content', 'import-results', 'audit-entries']) {
-        byId(id).replaceChildren();
-    }
-    for (const id of ['app-details', 'import-preview']) byId(id).hidden = true;
+    for (const id of ['app-list', 'app-details', 'operations', 'listener-status', 'keys-content', 'audit-entries']) byId(id).replaceChildren();
+    for (const group of settingsGroups) settingsFormTarget(group).replaceChildren();
+    invalidateImport();
+    byId('app-details').hidden = true;
     for (const id of ['count-apps', 'count-running', 'count-stopped', 'count-other']) byId(id).textContent = '—';
     renderExecutions();
     if (dialog.open) dialog.close();
@@ -380,6 +391,7 @@ function displayAuth() {
     byId('logout').hidden = !auth.protected || !auth.authenticated;
     byId('local-security').hidden = !auth.local;
     byId('protected-security').hidden = !auth.protected || !auth.authenticated;
+    byId('tab-security-sessions').hidden = !auth.protected;
     if (!auth.authenticated) {
         clearManagement();
         entry('login');
@@ -519,8 +531,18 @@ byId('revoke-sessions').addEventListener('click', event => void perform(event.cu
 
 function showPage() {
     if (byId('workspace').hidden) return;
-    const requested = location.hash.slice(1);
+    const previousPage = page;
+    const [requested, requestedSection] = location.hash.slice(1).split('/');
     page = pages.has(requested) ? requested : 'apps';
+    const sections = pageSections[page] || [];
+    const section = sections.includes(requestedSection) && !byId(`tab-${page}-${requestedSection}`).hidden ? requestedSection : sections[0];
+    for (const name of sections) {
+        const active = name === section;
+        byId(`section-${page}-${name}`).hidden = !active;
+        const link = byId(`tab-${page}-${name}`);
+        if (active) link.setAttribute('aria-current', 'page');
+        else link.removeAttribute('aria-current');
+    }
     if (page !== 'apps') closeApp();
     for (const name of pages) byId(`page-${name}`).hidden = name !== page;
     for (const link of document.querySelectorAll('[data-page]')) {
@@ -528,15 +550,22 @@ function showPage() {
         else link.removeAttribute('aria-current');
     }
     if (page === 'apps') {
-        void perform(null, loadApps);
+        if (section === 'registry') void perform(null, loadApps);
         scheduleExecutions();
     }
-    if (page === 'settings') void perform(null, loadSettings);
+    if (page === 'settings') {
+        byId('refresh-settings').hidden = section === 'updates';
+        if (section !== 'updates' && (!settingsData || (previousPage !== page && !hasSettingsDraft()))) void perform(null, loadSettings);
+    }
     if (page === 'keys') void perform(null, loadKeys);
     if (hostViews[page]) void loadHostView(page);
 }
 
 window.addEventListener('hashchange', showPage);
+byId('skip-main').addEventListener('click', event => {
+    event.preventDefault();
+    byId('main').focus();
+});
 
 function localExpiry(value) {
     const now = new Date(value);
@@ -1421,6 +1450,9 @@ function rememberExecution(record) {
 function renderExecutions() {
     const target = byId('operations');
     byId('refresh-operations').hidden = !executions.size;
+    const count = byId('operation-count');
+    count.hidden = !executions.size;
+    count.textContent = executions.size.toLocaleString(language);
     if (!executions.size) {
         empty(target, t('New operations and jobs appear here as they run.'));
         return;
@@ -1687,7 +1719,65 @@ function appFields(value, app) {
     const jobs = group(t('Job presets'));
     jobs.append(field(t('Presets (JSON)'), textarea('jobs', JSON.stringify(value.jobs || [], null, 2), 5),
         t('Define id, enabled and executable. Optional fields include args, parameters, directory and timeoutSeconds. Parameters contain name and type.')));
-    return [general, env, logFields(value.log), notificationFields(value.notifications, true), webhookFields(value.webhook), jobs];
+    return [
+        [t('Process'), general],
+        [t('Environment'), env],
+        [t('Logs'), logFields(value.log)],
+        [t('Notifications'), notificationFields(value.notifications, true)],
+        [t('Webhook'), webhookFields(value.webhook)],
+        [t('Job presets'), jobs],
+    ];
+}
+
+function appConfigSections(form, box, fields, initialSection) {
+    const tabs = element('div', null, 'page-tabs config-tabs');
+    tabs.setAttribute('role', 'tablist');
+    tabs.setAttribute('aria-label', t('Configuration'));
+    const sections = fields.map(([label, fieldset], index) => {
+        const tab = button(label);
+        const panel = element('div');
+        tab.id = `app-config-tab-${index}`;
+        panel.id = `app-config-section-${index}`;
+        tab.setAttribute('role', 'tab');
+        tab.setAttribute('aria-controls', panel.id);
+        panel.setAttribute('role', 'tabpanel');
+        panel.setAttribute('aria-labelledby', tab.id);
+        panel.append(fieldset);
+        tab.addEventListener('click', () => selectSection(index));
+        tabs.append(tab);
+        return {tab, panel, fieldset};
+    });
+    function selectSection(index) {
+        box.dataset.configSection = index;
+        sections.forEach(({tab, panel}, position) => {
+            const selected = position === index;
+            tab.setAttribute('aria-selected', selected);
+            tab.tabIndex = selected ? 0 : -1;
+            panel.hidden = !selected;
+        });
+    }
+    tabs.addEventListener('keydown', event => {
+        const index = sections.findIndex(({tab}) => tab === event.target);
+        if (index < 0) return;
+        const last = sections.length - 1;
+        const next = {ArrowLeft: index === 0 ? last : index - 1, ArrowRight: index === last ? 0 : index + 1, Home: 0, End: last}[event.key];
+        if (!Number.isInteger(next)) return;
+        event.preventDefault();
+        selectSection(next);
+        sections[next].tab.focus();
+    });
+    let revealingInvalid = false;
+    form.addEventListener('invalid', event => {
+        if (revealingInvalid) return;
+        const invalidGroup = event.target.closest('fieldset');
+        const index = sections.findIndex(({fieldset}) => fieldset === invalidGroup);
+        if (index < 0) return;
+        revealingInvalid = true;
+        selectSection(index);
+        queueMicrotask(() => { revealingInvalid = false; });
+    }, true);
+    form.append(tabs, ...sections.map(({panel}) => panel));
+    selectSection(initialSection);
 }
 
 function readAppFields(values, original = {}) {
@@ -1739,7 +1829,7 @@ function draftMode(form, data, value, app) {
     return data.needsRestart || values.get('environAction') !== 'keep' || fields.some(name => String(value[name] ?? '') !== values.get(name));
 }
 
-function renderAppConfig(data) {
+function renderAppConfig(data, section = 0) {
     const id = data?.appId || '';
     const value = data?.config || {};
     const app = appList.find(item => item.id === id);
@@ -1768,7 +1858,7 @@ function renderAppConfig(data) {
     }
     const form = element('form', null, 'stack');
     form.autocomplete = 'off';
-    form.append(...appFields(value, app));
+    appConfigSections(form, box, appFields(value, app), section);
     const save = submitButton(data ? t('Save draft') : t('Register application'), data ? '' : 'primary');
     save.value = data ? 'save' : 'apply';
     const controls = actionBar(save);
@@ -1816,7 +1906,7 @@ async function appMutation(id, suffix, method, body, generation) {
     if (!auth.authenticated) return;
     if (appView === generation && result) {
         appView++;
-        renderAppConfig(result);
+        renderAppConfig(result, Number(byId('app-details').dataset.configSection) || 0);
     }
     await loadApps();
     if (failure) message(failure, true);
@@ -2008,22 +2098,66 @@ async function loadSettings() {
     if (generation === settingsLoad) renderSettings(settings);
 }
 
-function listenerCandidate(form) {
-    const values = new FormData(form);
+function listenerCandidate(values) {
     const address = values.get('address').trim();
     if (!address) throw new APIError(400, t('Enter a listener address and port.'));
     return {address, allowRemote: values.has('allowRemote')};
 }
 
-function renderSettings(settings) {
+function settingsForm(name, fields, changes, preserveDrafts) {
+    const target = settingsFormTarget(name);
+    if (preserveDrafts && target.firstElementChild?.dataset.edited) return;
     const generation = settingsLoad;
+    const form = element('form', null, 'panel detail stack');
+    form.autocomplete = 'off';
+    const markEdited = () => { form.dataset.edited = 'true'; };
+    form.addEventListener('input', markEdited);
+    form.addEventListener('change', markEdited);
+    const save = submitButton(t('Save settings'));
+    const controls = actionBar(save);
+    if (name === 'network') {
+        controls.prepend(button(t('Check listener'), async () => {
+            const result = await api('/settings/listener/validate', {method: 'POST', body: listenerCandidate(new FormData(form))});
+            if (result.available) message(t('Listener is available.'));
+        }));
+    }
+    form.append(fields, controls);
+    onSubmit(form, async values => {
+        form.inert = true;
+        try {
+            const patch = await changes(values);
+            if (!patch || generation !== settingsLoad) return;
+            if (!Object.keys(patch).length) {
+                delete form.dataset.edited;
+                message(t('Settings are already up to date.'));
+                return;
+            }
+            let result;
+            try {
+                result = await api('/settings', {method: 'PATCH', body: {version: settingsData.version, ...patch}});
+            } catch (error) {
+                versionError(error, t('Instance settings'));
+            }
+            if (generation !== settingsLoad) return;
+            delete form.dataset.edited;
+            renderSettings(result, true);
+            message(name === 'network' && result.pendingListener ? t('Settings saved. The listener change is staged.') : t('Settings saved.'));
+        } finally {
+            form.inert = false;
+        }
+    });
+    target.replaceChildren(form);
+}
+
+function renderSettings(settings, preserveDrafts = false) {
+    settingsData = settings;
+    const generation = settingsLoad;
+    const pending = settings.pendingListener;
     const info = element('div', null, 'panel detail');
     const current = element('div', null, 'item-meta');
     current.append(labeledValue(t('Active listener'), settings.address), labeledValue(t('Access'), settings.allowRemote ? t('Remote enabled') : t('Local only')), labeledValue(t('Version'), settings.version));
     info.append(element('h2', t('Listener status')), current);
     if (settings.listenerError) info.append(element('p', safeDetail(settings.listenerError, t('The listener change failed.')), 'notice error'));
-
-    const pending = settings.pendingListener;
     if (pending) {
         const stage = element('div', null, 'item-meta');
         stage.append(labeledValue(pending.armed ? t('Handoff in progress') : t('Staged address'), pending.address), labeledValue(t('Access'), pending.allowRemote ? t('Remote enabled') : t('Local only')));
@@ -2031,58 +2165,36 @@ function renderSettings(settings) {
         if (!settings.listenerApplyAvailable) info.append(element('p', t('Applying a staged listener requires guardian mode.'), 'muted'));
         else if (!pending.armed) info.append(button(t('Apply staged listener'), () => applyListener(settings, generation), 'primary'));
     }
+    byId('listener-status').replaceChildren(info);
 
-    const form = element('form', null, 'panel detail stack');
-    form.autocomplete = 'off';
-    const markEdited = () => { form.dataset.edited = 'true'; };
-    form.addEventListener('input', markEdited);
-    form.addEventListener('change', markEdited);
     const general = group(t('General'), 'fields');
     general.append(field(t('Instance name'), input('name', settings.name, {maxLength: 256})),
         field(t('Distributed master'), input('master', settings.master), t('Enter host:port.')),
         field(t('Client URL'), input('clientURL', settings.clientURL, {type: 'url'}), t('Enter an HTTP or HTTPS URL.')));
-    const network = group(t('Network'), 'fields');
-    const address = input('address', pending?.address || settings.address, {required: true});
-    network.append(field(t('Listener address'), address, t('Enter an IP address or localhost and a port.')),
-        checkbox('allowRemote', t('Allow remote access'), pending?.allowRemote ?? settings.allowRemote));
-    const validate = button(t('Check listener'), async () => {
-        const result = await api('/settings/listener/validate', {method: 'POST', body: listenerCandidate(form)});
-        if (result.available) message(t('Listener is available.'));
-    });
-    network.append(actionBar(validate));
+    settingsForm('general', general, values => Object.fromEntries(
+        [...values].filter(([name, value]) => value !== (settings[name] || ''))), preserveDrafts);
 
-    form.append(general, network, logFields(settings.log), notificationFields(settings.notifications), submitButton(t('Save settings')));
-    onSubmit(form, async values => {
-        const body = {version: settings.version};
-        for (const name of ['name', 'master', 'clientURL']) {
-            if (values.get(name) !== (settings[name] || '')) body[name] = values.get(name);
-        }
+    const network = group(t('Network'), 'fields');
+    const initialAddress = pending?.address || settings.address;
+    const initialRemote = pending?.allowRemote ?? settings.allowRemote;
+    network.append(field(t('Listener address'), input('address', initialAddress, {required: true}), t('Enter an IP address or localhost and a port.')),
+        checkbox('allowRemote', t('Allow remote access'), initialRemote));
+    settingsForm('network', network, async values => {
+        const plan = listenerCandidate(values);
+        if (plan.address === initialAddress && plan.allowRemote === initialRemote) return {};
+        if (plan.allowRemote && !auth.protected) throw new APIError(403, t('Set up an administrator in Security before enabling remote access.'));
+        if (plan.allowRemote && !await requireRecent()) return null;
+        return plan;
+    }, preserveDrafts);
+
+    settingsForm('logging', logFields(settings.log), values => {
         const log = readLog(values);
-        const previousLog = settings.log || {};
-        if (['daily', 'maxSizeMB', 'maxAgeDays', 'maxBackups'].some(name => previousLog[name] !== log[name])) body.log = log;
+        return ['daily', 'maxSizeMB', 'maxAgeDays', 'maxBackups'].some(name => settings.log?.[name] !== log[name]) ? {log} : {};
+    }, preserveDrafts);
+    settingsForm('notifications', notificationFields(settings.notifications), values => {
         const notifications = readNotifications(values);
-        if (Object.values(notifications).some(value => value !== undefined)) body.notifications = notifications;
-        const plan = listenerCandidate(form);
-        if (plan.address !== (pending?.address || settings.address) || plan.allowRemote !== (pending?.allowRemote ?? settings.allowRemote)) {
-            if (plan.allowRemote && !auth.protected) throw new APIError(403, t('Set up an administrator in Security before enabling remote access.'));
-            if (plan.allowRemote && !await requireRecent()) return;
-            Object.assign(body, plan);
-        }
-        if (Object.keys(body).length === 1) {
-            message(t('Settings are already up to date.'));
-            return;
-        }
-        let result;
-        try {
-            result = await api('/settings', {method: 'PATCH', body});
-        } catch (error) {
-            versionError(error, t('Instance settings'));
-        }
-        if (generation !== settingsLoad) return;
-        renderSettings(result);
-        message(result.pendingListener ? t('Settings saved. The listener change is staged.') : t('Settings saved.'));
-    });
-    byId('settings-content').replaceChildren(info, form);
+        return Object.values(notifications).some(value => value !== undefined) ? {notifications} : {};
+    }, preserveDrafts);
 }
 
 async function applyListener(settings, generation) {
@@ -2096,11 +2208,14 @@ async function applyListener(settings, generation) {
         versionError(error, t('Instance settings'));
     }
     if (generation !== settingsLoad) return;
-    renderSettings({...settings, pendingListener: {...pending, armed: true}});
+    renderSettings({...settingsData, pendingListener: {...pending, armed: true}}, true);
     message(t('Listener handoff accepted{0}. Reconnect at {1} to verify the active listener.', result.operationId ? ` (${result.operationId})` : '', pending.address));
 }
 
-byId('refresh-settings').addEventListener('click', event => void perform(event.currentTarget, loadSettings));
+byId('refresh-settings').addEventListener('click', event => void perform(event.currentTarget, async () => {
+    if (hasSettingsDraft() && !await confirmAction(t('Reload settings'), t('Discard unsaved form changes and load the current version?'), t('Reload'))) return;
+    await loadSettings();
+}));
 
 function invalidateImport() {
     importGeneration++;
@@ -2182,6 +2297,7 @@ onSubmit(byId('import-form'), async () => {
     if (generation !== importGeneration) return;
     importPlan = {preview, savedApps: false, savedSettings: false};
     renderImport(importPlan);
+    if (!byId('section-backup-import').hidden && page === 'backup') byId('import-title').focus();
 });
 
 async function commitImport(plan, resource) {
@@ -2242,7 +2358,7 @@ gopmLocale.init({hasUnsavedInput: () => {
     const credentials = byId('password-form').elements;
     return Boolean(appDirty || entry.username.value || entry.password.value || credentials.password.value ||
         credentials.newPassword.value || (auth.protected && credentials.username.value !== (auth.username || '')) ||
-        byId('import-yaml').value || byId('import-file').files.length || byId('settings-content').querySelector('form[data-edited]'));
+        byId('import-yaml').value || byId('import-file').files.length || hasSettingsDraft());
 }});
 renderExecutions();
 void perform(null, async () => {

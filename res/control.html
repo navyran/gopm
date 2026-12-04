@@ -5,12 +5,13 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="referrer" content="no-referrer">
     <title data-i18n>gopm · Control plane</title>
+    <link rel="icon" href="/res/images/favicon.ico">
     <link rel="stylesheet" href="/res/control.css">
     <script src="/res/locale.js" defer></script>
     <script src="/res/control.js" defer></script>
 </head>
 <body>
-    <a class="skip-link" href="#main"><span data-i18n>Skip to content</span></a>
+    <a id="skip-main" class="skip-link" href="#main"><span data-i18n>Skip to content</span></a>
     <header class="topbar">
         <a class="brand" href="/manage" aria-label="gopm control plane" data-i18n-aria-label>
             <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
@@ -64,36 +65,40 @@
                     <button id="update-notice-instructions" type="button"><span data-i18n>Upgrade instructions</span></button>
                 </div>
                 <section id="page-apps" aria-labelledby="apps-title" hidden>
-                    <header class="page-header">
-                        <div><h1 id="apps-title"><span data-i18n>Applications</span></h1><p class="muted"><span data-i18n>Manage registered processes, configuration and output.</span></p></div>
-                        <div class="actions"><button id="refresh-apps" type="button"><span data-i18n>Refresh</span></button><button id="open-app" type="button"><span data-i18n>Open by ID</span></button><button id="new-app" class="primary" type="button"><span data-i18n>Register application</span></button></div>
-                    </header>
-                    <div class="fleet" aria-label="Application status summary" data-i18n-aria-label>
-                        <div><span><span data-i18n>Registered</span></span><strong id="count-apps">—</strong></div>
-                        <div><span><span data-i18n>Running</span></span><strong id="count-running">—</strong></div>
-                        <div><span><span data-i18n>Stopped</span></span><strong id="count-stopped">—</strong></div>
-                        <div><span><span data-i18n>Other states</span></span><strong id="count-other">—</strong></div>
-                    </div>
-                    <div class="sheet panel">
-                        <div id="app-batch-tools" class="bar app-batch-tools" hidden>
-                            <div class="actions">
-                                <label class="checkbox"><input id="select-all-apps" type="checkbox"><span data-i18n>Select all</span></label>
-                                <span id="app-selection-count" class="muted" role="status"></span>
-                                <button id="clear-app-selection" type="button"><span data-i18n>Clear selection</span></button>
-                            </div>
-                            <div class="actions" role="group" aria-label="Batch actions" data-i18n-aria-label>
-                                <button id="batch-start" type="button"><span data-i18n>Batch start</span></button>
-                                <button id="batch-stop" type="button"><span data-i18n>Batch stop</span></button>
-                                <button id="batch-restart" type="button"><span data-i18n>Batch restart</span></button>
-                                <button id="batch-remove" type="button" class="danger"><span data-i18n>Batch remove</span></button>
-                            </div>
+                    <header class="page-header"><h1 id="apps-title" data-i18n>Applications</h1></header>
+                    <nav class="page-tabs" aria-labelledby="apps-title">
+                        <a id="tab-apps-registry" data-section href="#apps/registry"><span data-i18n>Application list</span></a>
+                        <a id="tab-apps-activity" data-section href="#apps/activity"><span data-i18n>Operations &amp; jobs</span><span id="operation-count" class="tab-count" hidden></span></a>
+                    </nav>
+                    <section id="section-apps-registry" class="page-section" aria-labelledby="tab-apps-registry" hidden>
+                        <div class="actions section-actions"><button id="refresh-apps" type="button" data-i18n>Refresh</button><button id="open-app" type="button" data-i18n>Open by ID</button><button id="new-app" class="primary" type="button" data-i18n>Register application</button></div>
+                        <div class="fleet" aria-label="Application status summary" data-i18n-aria-label>
+                            <div><span data-i18n>Registered</span><strong id="count-apps">—</strong></div>
+                            <div><span data-i18n>Running</span><strong id="count-running">—</strong></div>
+                            <div><span data-i18n>Stopped</span><strong id="count-stopped">—</strong></div>
+                            <div><span data-i18n>Other states</span><strong id="count-other">—</strong></div>
                         </div>
-                        <div id="app-batch-results" class="app-batch-results" role="status" hidden></div>
-                        <div id="app-list"></div>
-                    </div>
-                    <section id="operation-panel" class="panel detail" aria-labelledby="operation-title">
-                        <div class="bar"><h2 id="operation-title"><span data-i18n>Operations &amp; jobs</span></h2><div class="actions"><button id="find-execution" type="button"><span data-i18n>Look up by ID</span></button><button id="refresh-operations" type="button" hidden><span data-i18n>Refresh results</span></button></div></div>
-                        <div id="operations"></div>
+                        <div class="sheet panel">
+                            <div id="app-batch-tools" class="bar app-batch-tools" hidden>
+                                <div class="actions">
+                                    <label class="checkbox"><input id="select-all-apps" type="checkbox"><span data-i18n>Select all</span></label>
+                                    <span id="app-selection-count" class="muted" role="status"></span>
+                                    <button id="clear-app-selection" type="button"><span data-i18n>Clear selection</span></button>
+                                </div>
+                                <div class="actions" role="group" aria-label="Batch actions" data-i18n-aria-label>
+                                    <button id="batch-start" type="button"><span data-i18n>Batch start</span></button>
+                                    <button id="batch-stop" type="button"><span data-i18n>Batch stop</span></button>
+                                    <button id="batch-restart" type="button"><span data-i18n>Batch restart</span></button>
+                                    <button id="batch-remove" type="button" class="danger"><span data-i18n>Batch remove</span></button>
+                                </div>
+                            </div>
+                            <div id="app-batch-results" class="app-batch-results" role="status" hidden></div>
+                            <div id="app-list"></div>
+                        </div>
+                    </section>
+                    <section id="section-apps-activity" class="page-section" aria-labelledby="tab-apps-activity" hidden>
+                        <div class="actions section-actions"><button id="find-execution" type="button" class="primary" data-i18n>Look up by ID</button><button id="refresh-operations" type="button" hidden data-i18n>Refresh results</button></div>
+                        <div id="operations" class="panel sheet"></div>
                     </section>
                 </section>
                 <section id="page-processes" aria-labelledby="processes-title" hidden>
@@ -108,11 +113,11 @@
                             <label><span data-i18n>Search by PID or name</span><input id="search-processes" type="search"></label>
                             <label class="checkbox"><input id="include-managed-processes" type="checkbox"><span data-i18n>Include processes protected by gopm</span></label>
                         </div>
-                        <div id="processes-results"></div>
                         <div id="processes-pager" class="bar host-pager" hidden>
                             <span id="processes-range" class="muted" role="status"></span>
                             <div class="actions"><button id="processes-previous" type="button" data-i18n>Previous page</button><button id="processes-next" type="button" data-i18n>Next page</button></div>
                         </div>
+                        <div id="processes-results"></div>
                     </div>
                 </section>
                 <section id="page-ports" aria-labelledby="ports-title" hidden>
@@ -130,16 +135,32 @@
                                 <option value="udp">UDP</option>
                             </select></label>
                         </div>
-                        <div id="ports-results"></div>
                         <div id="ports-pager" class="bar host-pager" hidden>
                             <span id="ports-range" class="muted" role="status"></span>
                             <div class="actions"><button id="ports-previous" type="button" data-i18n>Previous page</button><button id="ports-next" type="button" data-i18n>Next page</button></div>
                         </div>
+                        <div id="ports-results"></div>
                     </div>
                 </section>
                 <section id="page-settings" aria-labelledby="settings-title" hidden>
-                    <header class="page-header"><div><h1 id="settings-title"><span data-i18n>Instance settings</span></h1><p class="muted"><span data-i18n>Manage the host configuration and defaults for applications.</span></p></div><button id="refresh-settings" type="button"><span data-i18n>Reload settings</span></button></header>
-                    <section class="panel detail" aria-labelledby="update-title">
+                    <header class="page-header"><h1 id="settings-title" data-i18n>Instance settings</h1><button id="refresh-settings" type="button" data-i18n>Reload settings</button></header>
+                    <nav class="page-tabs" aria-labelledby="settings-title">
+                        <a id="tab-settings-general" data-section href="#settings/general" data-i18n>General</a>
+                        <a id="tab-settings-network" data-section href="#settings/network" data-i18n>Network</a>
+                        <a id="tab-settings-logging" data-section href="#settings/logging" data-i18n>Logs</a>
+                        <a id="tab-settings-notifications" data-section href="#settings/notifications" data-i18n>Notifications</a>
+                        <a id="tab-settings-updates" data-section href="#settings/updates" data-i18n>Updates</a>
+                    </nav>
+                    <div id="settings-content">
+                        <section id="section-settings-general" class="page-section" aria-labelledby="tab-settings-general" hidden><div id="settings-general-form"></div></section>
+                        <section id="section-settings-network" class="page-section" aria-labelledby="tab-settings-network" hidden>
+                            <div id="listener-status"></div>
+                            <div id="settings-network-form"></div>
+                        </section>
+                        <section id="section-settings-logging" class="page-section" aria-labelledby="tab-settings-logging" hidden><div id="settings-logging-form"></div></section>
+                        <section id="section-settings-notifications" class="page-section" aria-labelledby="tab-settings-notifications" hidden><div id="settings-notifications-form"></div></section>
+                    </div>
+                    <section id="section-settings-updates" class="panel detail page-section" aria-labelledby="tab-settings-updates" hidden>
                         <h2 id="update-title"><span data-i18n>gopm updates</span></h2>
                         <div class="item-meta"><span data-i18n>Installed version</span> <code id="update-current-version">—</code></div>
                         <div class="actions update-controls">
@@ -160,35 +181,38 @@
                             <button id="update-instructions" type="button" hidden><span data-i18n>Upgrade instructions</span></button>
                         </div>
                     </section>
-                    <div id="settings-content"></div>
                 </section>
                 <section id="page-security" aria-labelledby="security-title" hidden>
-                    <header class="page-header"><div><h1 id="security-title"><span data-i18n>Security</span></h1><p class="muted"><span data-i18n>Manage administrator access and browser sessions.</span></p></div></header>
-                    <div id="local-security" class="panel detail" hidden>
-                        <h2><span data-i18n>Set up an administrator</span></h2>
-                        <p><span data-i18n>Local access is open. Set an administrator account to require authentication and enable API Key management.</span></p>
-                        <button id="start-setup" class="primary" type="button"><span data-i18n>Set up administrator</span></button>
-                    </div>
-                    <div id="protected-security" class="cards" hidden>
-                        <section class="panel detail">
-                            <h2><span data-i18n>Administrator credentials</span></h2>
-                            <p class="muted"><span data-i18n>Saving credentials ends all existing sessions and creates a new session for you.</span></p>
+                    <header class="page-header"><h1 id="security-title" data-i18n>Security</h1></header>
+                    <nav class="page-tabs" aria-labelledby="security-title">
+                        <a id="tab-security-account" data-section href="#security/account" data-i18n>Administrator</a>
+                        <a id="tab-security-sessions" data-section href="#security/sessions" data-i18n>Browser sessions</a>
+                        <a id="tab-security-audit" data-section href="#security/audit" data-i18n>Audit log</a>
+                    </nav>
+                    <section id="section-security-account" class="page-section form-width" aria-labelledby="tab-security-account" hidden>
+                        <div id="local-security" class="panel detail" hidden>
+                            <h2 data-i18n>Set up an administrator</h2>
+                            <p data-i18n>Local access is open. Set an administrator account to require authentication and enable API Key management.</p>
+                            <button id="start-setup" class="primary" type="button" data-i18n>Set up administrator</button>
+                        </div>
+                        <div id="protected-security" class="panel detail" hidden>
+                            <h2 data-i18n>Administrator credentials</h2>
+                            <p class="muted" data-i18n>Saving credentials ends all existing sessions and creates a new session for you.</p>
                             <form id="password-form" class="stack" method="post">
                                 <label><span data-i18n>Username</span><input name="username" autocomplete="username" maxlength="128" required></label>
                                 <label><span data-i18n>Current password</span><input name="password" type="password" autocomplete="current-password" maxlength="512" required></label>
                                 <label><span data-i18n>New password</span><input name="newPassword" type="password" autocomplete="new-password" minlength="7" maxlength="512" required></label>
-                                <button class="primary" type="submit"><span data-i18n>Save credentials</span></button>
+                                <button class="primary" type="submit" data-i18n>Save credentials</button>
                             </form>
-                        </section>
-                        <section class="panel detail">
-                            <h2><span data-i18n>Browser sessions</span></h2>
-                            <p class="muted"><span data-i18n>End every browser session, including this one.</span></p>
-                            <button id="revoke-sessions" type="button" class="danger"><span data-i18n>Revoke all sessions</span></button>
-                        </section>
-                    </div>
-                    <section class="panel detail" aria-labelledby="audit-title">
-                        <div class="bar"><h2 id="audit-title"><span data-i18n>Audit log</span></h2><button id="refresh-audit" type="button"><span data-i18n>Load audit entries</span></button></div>
-                        <div id="audit-entries"></div>
+                        </div>
+                    </section>
+                    <section id="section-security-sessions" class="panel detail page-section form-width" aria-labelledby="tab-security-sessions" hidden>
+                        <p class="muted" data-i18n>End every browser session, including this one.</p>
+                        <button id="revoke-sessions" type="button" class="danger" data-i18n>Revoke all sessions</button>
+                    </section>
+                    <section id="section-security-audit" class="page-section" aria-labelledby="tab-security-audit" hidden>
+                        <div class="actions section-actions"><button id="refresh-audit" type="button" data-i18n>Load audit entries</button></div>
+                        <div id="audit-entries" class="panel sheet"></div>
                     </section>
                 </section>
                 <section id="page-keys" aria-labelledby="keys-title" hidden>
@@ -196,26 +220,26 @@
                     <div id="keys-content" class="sheet panel"></div>
                 </section>
                 <section id="page-backup" aria-labelledby="backup-title" hidden>
-                    <header class="page-header"><div><h1 id="backup-title"><span data-i18n>Import &amp; export</span></h1><p class="muted"><span data-i18n>Preview a YAML import or download a redacted backup.</span></p></div></header>
-                    <div class="cards">
-                        <section class="panel detail">
-                            <h2><span data-i18n>Export configuration</span></h2>
-                            <p class="muted"><span data-i18n>Download the current configuration with sensitive values removed.</span></p>
-                            <button id="export-config" type="button"><span data-i18n>Download YAML</span></button>
+                    <header class="page-header"><h1 id="backup-title" data-i18n>Import &amp; export</h1></header>
+                    <nav class="page-tabs" aria-labelledby="backup-title">
+                        <a id="tab-backup-import" data-section href="#backup/import" data-i18n>Import configuration</a>
+                        <a id="tab-backup-export" data-section href="#backup/export" data-i18n>Export configuration</a>
+                    </nav>
+                    <section id="section-backup-import" class="page-section" aria-labelledby="tab-backup-import" hidden>
+                        <form id="import-form" class="panel detail stack">
+                            <label><span data-i18n>YAML file</span><input id="import-file" type="file" accept=".yaml,.yml,text/yaml,application/yaml"></label>
+                            <label><span data-i18n>YAML contents</span><textarea id="import-yaml" spellcheck="false" rows="8"></textarea></label>
+                            <button type="submit" class="primary" data-i18n>Preview import</button>
+                        </form>
+                        <section id="import-preview" class="panel detail" aria-labelledby="import-title" hidden>
+                            <h2 id="import-title" tabindex="-1" data-i18n>Import preview</h2>
+                            <div id="import-results"></div>
+                            <div id="import-actions" class="actions"></div>
                         </section>
-                        <section class="panel detail">
-                            <h2><span data-i18n>Import configuration</span></h2>
-                            <form id="import-form" class="stack">
-                                <label><span data-i18n>YAML file</span><input id="import-file" type="file" accept=".yaml,.yml,text/yaml,application/yaml"></label>
-                                <label><span data-i18n>YAML contents</span><textarea id="import-yaml" spellcheck="false" rows="8"></textarea></label>
-                                <button type="submit" class="primary"><span data-i18n>Preview import</span></button>
-                            </form>
-                        </section>
-                    </div>
-                    <section id="import-preview" class="panel detail" aria-labelledby="import-title" hidden>
-                        <h2 id="import-title"><span data-i18n>Import preview</span></h2>
-                        <div id="import-results"></div>
-                        <div id="import-actions" class="actions"></div>
+                    </section>
+                    <section id="section-backup-export" class="panel detail page-section form-width" aria-labelledby="tab-backup-export" hidden>
+                        <p class="muted" data-i18n>Download the current configuration with sensitive values removed.</p>
+                        <button id="export-config" class="primary" type="button" data-i18n>Download YAML</button>
                     </section>
                 </section>
             </div>

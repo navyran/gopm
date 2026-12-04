@@ -51,6 +51,7 @@ function fixture() {
         scrollIntoView() { throw new Error('opening details must not scroll the application list'); }
         getBoundingClientRect() { return {left: 300, right: 1000, top: 0, bottom: 700}; }
         get childElementCount() { return this.children.length; }
+        get firstElementChild() { return this.children[0]; }
     }
     const get = id => {
         if (!nodes.has(id)) { const node = new Element(); node.id = id; nodes.set(id, node); }
@@ -453,6 +454,83 @@ test('list removal closes a drawer opened for the same application while deletio
     await pending;
     assert.equal(f.get('app-drawer').open, false);
     assert.equal(f.get('app-details').children.length, 0);
+});
+
+test('page links resolve to one section and preserve legacy top-level hashes', async () => {
+    const f = fixture();
+    f.context.fixtureApi = async () => [];
+    for (const [hash, page, active, inactive] of [
+        ['#apps/activity', 'apps', 'activity', 'registry'],
+        ['#settings/updates', 'settings', 'updates', 'general'],
+        ['#security/audit', 'security', 'audit', 'account'],
+        ['#backup/export', 'backup', 'export', 'import'],
+        ['#backup', 'backup', 'import', 'export'],
+        ['#backup/missing', 'backup', 'import', 'export'],
+    ]) {
+        f.context.location.hash = hash;
+        f.run('showPage()');
+        assert.equal(f.get(`page-${page}`).hidden, false);
+        assert.equal(f.get(`section-${page}-${active}`).hidden, false);
+        assert.equal(f.get(`section-${page}-${inactive}`).hidden, true);
+        assert.equal(f.get(`tab-${page}-${active}`).getAttribute('aria-current'), 'page');
+    }
+    await new Promise(resolve => setImmediate(resolve));
+});
+
+test('settings tabs save independently and keep other drafts on the latest saved version', async () => {
+    const f = fixture();
+    let settings = {version: 7, name: 'original', address: '127.0.0.1:11313', allowRemote: false};
+    const requests = [];
+    f.context.fixtureApi = async (path, options) => {
+        assert.equal(path, '/settings');
+        if (!options) return settings;
+        requests.push(JSON.parse(JSON.stringify(options.body)));
+        settings = {...settings, ...options.body, version: settings.version + 1};
+        return settings;
+    };
+    f.run("location.hash = '#settings'; showPage();");
+    await new Promise(resolve => setImmediate(resolve));
+    const general = f.get('settings-general-form').firstElementChild;
+    const network = f.get('settings-network-form').firstElementChild;
+    const name = general.firstElementChild.children[1].children.find(control => control.name === 'name');
+    const address = network.firstElementChild.children[1].children.find(control => control.name === 'address');
+    address.value = '';
+    await network.fire('input');
+    f.run("location.hash = '#settings/network'; showPage(); location.hash = '#settings/general'; showPage();");
+    name.value = 'updated';
+    await general.fire('input');
+    await general.fire('submit', {submitter: f.find(general, 'Save settings')});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(requests, [{version: 7, name: 'updated'}]);
+    assert.equal(f.get('settings-network-form').firstElementChild, network);
+    assert.equal(address.value, '');
+    assert.equal(f.run('hasSettingsDraft()'), true);
+
+    f.run("location.hash = '#settings/network'; showPage();");
+    address.value = '127.0.0.1:18083';
+    await network.fire('submit', {submitter: f.find(network, 'Save settings')});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(requests[1], {version: 8, address: '127.0.0.1:18083', allowRemote: false});
+    assert.equal(f.run('hasSettingsDraft()'), false);
+});
+
+test('app configuration keeps controls mounted and reveals an invalid field in another tab', async () => {
+    const f = fixture();
+    await f.run("openApp('alpha', 'config')");
+    const form = f.get('app-details').children.find(node => node.tagName === 'FORM');
+    const [tabs, process, environment] = form.children;
+    const [processTab, environmentTab] = tabs.children;
+    const field = process.firstElementChild.children.flatMap(label => label.children).find(control => control.name === 'command');
+    field.value = 'sleep 60';
+    await tabs.fire('keydown', {target: processTab, key: 'ArrowRight'});
+    assert.equal(f.document.activeElement, environmentTab);
+    assert.equal(process.hidden, true);
+    assert.equal(environment.hidden, false);
+    assert.equal(environmentTab.getAttribute('aria-selected'), 'true');
+    await form.fire('invalid', {target: field});
+    assert.equal(process.hidden, false);
+    assert.equal(environment.hidden, true);
+    assert.equal(field.value, 'sleep 60');
 });
 
 test('host processes open from the hash, default to external processes and paginate filtered results', async () => {
