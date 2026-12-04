@@ -37,11 +37,22 @@ func DefaultPolicy() Policy {
 }
 
 type State struct {
+	Generation  uint64                 `json:"generation"`
+	OperationID string                 `json:"operationId,omitempty"`
+	Dirty       bool                   `json:"dirty"`
+	Owners      []Ownership            `json:"owners,omitempty"`
+	Restarts    []time.Time            `json:"restarts,omitempty"`
+	ActiveDirty bool                   `json:"activeDirty,omitempty"`
+	Unverified  []UnverifiedGeneration `json:"unverifiedGenerations,omitempty"`
+	RecoveryID  string                 `json:"recoveryId,omitempty"`
+}
+
+// UnverifiedGeneration records historical ownership only. Its process IDs and
+// handles must never be used to clean up the current generation.
+type UnverifiedGeneration struct {
 	Generation  uint64      `json:"generation"`
 	OperationID string      `json:"operationId,omitempty"`
-	Dirty       bool        `json:"dirty"`
 	Owners      []Ownership `json:"owners,omitempty"`
-	Restarts    []time.Time `json:"restarts,omitempty"`
 }
 type request struct {
 	Generation  uint64
@@ -183,7 +194,7 @@ func token() (string, error) {
 	_, e := rand.Read(b)
 	return hex.EncodeToString(b), e
 }
-func workerEnv(addr, t string, g uint64, op string, recovery bool) []string {
+func workerEnv(addr, t string, g uint64, op string, recovery bool, recoveryID string) []string {
 	env := []string{}
 	for _, v := range os.Environ() {
 		if strings.HasPrefix(v, "GOPM_WORKER=") || strings.HasPrefix(v, "GOPM_GUARDIAN_") || strings.HasPrefix(v, "GOPM_GENERATION=") || strings.HasPrefix(v, "GOPM_OPERATION_ID=") || strings.HasPrefix(v, "GOPM_RECOVERY=") {
@@ -195,8 +206,7 @@ func workerEnv(addr, t string, g uint64, op string, recovery bool) []string {
 	if recovery {
 		recoveryFlag = "1"
 	}
-	env = append(env, "GOPM_RECOVERY="+recoveryFlag)
-	return append(env, "GOPM_WORKER=1", "GOPM_GUARDIAN_ADDR="+addr, "GOPM_GUARDIAN_TOKEN="+t, "GOPM_GENERATION="+strconv.FormatUint(g, 10), "GOPM_OPERATION_ID="+op)
+	return append(env, "GOPM_RECOVERY="+recoveryFlag, "GOPM_WORKER=1", "GOPM_GUARDIAN_ADDR="+addr, "GOPM_GUARDIAN_TOKEN="+t, "GOPM_GENERATION="+strconv.FormatUint(g, 10), "GOPM_OPERATION_ID="+op, "GOPM_GUARDIAN_RECOVERY_ID="+recoveryID)
 }
 
 // WithOfflineInstance excludes all guardian worker generations while a local
@@ -214,13 +224,14 @@ func WithOfflineInstance(config string, maintenance func() error) error {
 	return maintenance()
 }
 
-// Run holds the instance lock for every generation. A dirty ledger is deliberately
-// fail-closed: Unix cannot safely infer process identity after guardian death.
+// Run holds the instance lock for every generation. After an unclean exit it
+// preserves historical ownership records and starts a freshly contained worker.
 func Run(ctx context.Context, config string, p Policy) error {
 	return run(ctx, config, p, false)
 }
 
-// Resume 在持有实例锁后按已有运行快照冷启动；快照缺失或哈希不匹配时由 worker 拒绝恢复。
+// Resume starts with the saved runtime intent when the previous generation was
+// cleaned up. Startup after an unclean exit defers program launches to operators.
 func Resume(ctx context.Context, config string, p Policy) error {
 	return run(ctx, config, p, true)
 }
@@ -260,8 +271,21 @@ func run(ctx context.Context, config string, p Policy, initialRecovery bool) err
 		if e = json.Unmarshal(b, &s.state); e != nil {
 			return e
 		}
-		if s.state.Dirty {
-			return errors.New("guardian: unclean previous exit; verify recorded process ownership before removing dirty ledger")
+		// A legacy ledger uses Dirty for the active generation. A recovery ledger
+		// keeps Dirty set for historical records even after a clean shutdown.
+		if s.state.Dirty && (s.state.ActiveDirty || len(s.state.Unverified) == 0) {
+			s.state.Unverified = append(s.state.Unverified, UnverifiedGeneration{
+				Generation:  s.state.Generation,
+				OperationID: s.state.OperationID,
+				Owners:      s.state.Owners,
+			})
+			s.state.OperationID = ""
+			s.state.RecoveryID = rand.Text()
+			initialRecovery = false
+		}
+		if len(s.state.Unverified) > 0 && !validRecoveryID(s.state.RecoveryID) {
+			s.state.RecoveryID = rand.Text()
+			initialRecovery = false
 		}
 	} else if !os.IsNotExist(e) {
 		return e
@@ -289,10 +313,15 @@ func run(ctx context.Context, config string, p Policy, initialRecovery bool) err
 		return errors.New("guardian: persistent restart budget exhausted")
 	}
 	recovery := initialRecovery
+	recoveryID := ""
+	if len(s.state.Unverified) > 0 {
+		recoveryID = s.state.RecoveryID
+	}
 	for {
 		s.mu.Lock()
 		s.state.Generation++
 		s.state.Dirty = true
+		s.state.ActiveDirty = recoveryID != ""
 		s.frozen = true
 		s.probe = ""
 		e = s.save()
@@ -302,7 +331,7 @@ func run(ctx context.Context, config string, p Policy, initialRecovery bool) err
 			return e
 		}
 		cmd := exec.Command(exe, "--conf", config, "start-server", "-f")
-		cmd.Env = workerEnv(l.Addr().String(), t, g, op, recovery)
+		cmd.Env = workerEnv(l.Addr().String(), t, g, op, recovery, recoveryID)
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 		// Worker itself is contained before its first instruction on Windows.
@@ -385,7 +414,8 @@ func run(ctx context.Context, config string, p Policy, initialRecovery bool) err
 			return e
 		}
 		s.mu.Lock()
-		s.state.Dirty = false
+		s.state.ActiveDirty = false
+		s.state.Dirty = recoveryID != ""
 		e = s.save()
 		s.mu.Unlock()
 		if e != nil {

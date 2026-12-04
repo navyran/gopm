@@ -6,6 +6,8 @@
 
 打开 `/manage` 管理应用、实例配置和 API Key。新实例默认监听 `127.0.0.1:11313`。使用自定义管理地址时，在 `--conf` 指定的配置中同时设置监听地址 `server.addr` 和 CLI 访问地址 `client.server_url`。例如，监听 `127.0.0.1:18083` 的隔离实例可将 `client.server_url` 设为 `http://127.0.0.1:18083`。设置管理员后，浏览器通过会话登录，CLI 从 `GOPM_API_KEY` 读取 Bearer Key。为 `gopm shutdown` 和 `gopm shutdown --restart` 分配 `instance:operate`，为应用命令单独分配应用范围。版本化接口规范可从 `/api/v1/openapi` 读取。
 
+全新实例的默认账号为 `admin`，默认密码可在登录页查看。首次登录请在服务端直接打开 `http://127.0.0.1:11313/login`，使用自定义端口时换成实际监听端口。登录后在「安全」中修改密码，再使用远程入口。没有图形界面的服务器可以通过已认证的 SSH 本地端口转发访问回环监听地址，也可以停服后用下面的命令设置管理员密码。
+
 忘记管理员密码时，先停止实例，再用 `gopm --conf /absolute/config.yml recover-account --username <username>` 从标准输入接收新密码。正常恢复保留现有 Key 及吊销记录。认证文件丢失或损坏时，显式传入 `--discard-damaged-security` 才能重建，此时原 Key 全部失效。
 
 ## macOS
@@ -24,11 +26,11 @@ guardian 在 worker 挂起期间先分配带 KILL_ON_JOB_CLOSE 的 Job 再恢复
 
 ## 崩溃与重启恢复
 
-配置文件旁的 `.guardian.json` 是版本代数、operationId、归属信息和重启预算账本，`.guardian.json.lock` 是系统实例锁。账本含 dirty 标记表示上次未完成清理；guardian 会拒绝启动，避免重复进程或误杀复用 PID 的其他程序。即使 Windows Job 已自动清理，也需要人工核实后解除 dirty 状态。不要仅凭 PID 或进程名批量终止进程，不要在运行中删除锁或账本。
+配置文件旁的 `.guardian.json` 记录代数、operationId、进程归属和重启预算，`.guardian.json.lock` 是系统实例锁。发现上一次退出未完成清理时，gopm 将旧进程归属保存在账本的 `unverifiedGenerations`，并启动新的受管 worker。首次启动跳过自动拉起，授权用户仍可手动启停应用和执行任务。新一代只控制自己登记的进程。管理接口 `/api/diagnostics` 的 `ownershipReviewPending` 表示旧归属仍待核实。
 
-恢复前先停用服务管理器的自动拉起并保留账本及日志，依据其中出生身份/配置与目标系统工具核实旧 worker 和所有受管容器已退出。确认无残留后备份账本，再移走原账本，重新启动；无法确认时保持停机。预算在账本中持久保留，默认 5 分钟最多 5 次替换；不要通过服务包装器不断删除状态文件绕过预算。
+恢复期间保留原有 `runtime.json`，手动启停状态另存在 `runtime-recovery-<recoveryId>.json`。当前 worker 清理完成后，历史记录仍保留，`dirty` 仍为真。恢复正常冷启动前，先停止 gopm，核实旧 worker 及进程组或 Job 已退出，再备份并移走账本。Windows 上单个 PID 消失不足以证明整个 Job 或进程树已清理。预算在账本中持久保留，默认 5 分钟最多 5 次替换。
 
-正常重启的业务期望集合由配置目录内的 `runtime.json` 保存；worker 在请求替换前完成排空事务并传入 operationId。新 worker 通过 `GOPM_GENERATION` 与 `GOPM_OPERATION_ID` 关联进度。冷启动按 `start_auto` 启动，同一 guardian 内换代按快照恢复，手工停止的程序保持停止。恢复快照缺失、损坏、清理失败或配置哈希不匹配时拒绝恢复，不回退为自动启动全部程序。
+正常重启的业务期望集合由配置目录内的 `runtime.json` 保存。worker 在请求替换前完成排空事务并传入 operationId，新 worker 通过 `GOPM_GENERATION` 与 `GOPM_OPERATION_ID` 关联进度。冷启动按 `start_auto` 启动，同一 guardian 内换代或显式 `--resume` 按快照恢复，手工停止的程序保持停止。快照缺失、损坏、记录清理失败或配置哈希不匹配时，管理页照常提供服务，跳过自动启动并记录原因。单个程序启动失败时，gopm 日志会标明程序名和可用的系统错误码或退出码，程序输出仍可在各自日志中查看。
 
 可选 `stop_command`（API JSON 为 `stopCommand`）可调用应用自己的退出接口，尤其适合 Windows 程序。它继承程序的目录、环境和账号，与主程序共用 `stop_timeout` 宽限期；失败或超时后仍由进程组/Job 完成强制清理。没有配置时沿用默认停止流程。`start_retries` 表示每次人工启动后的额外尝试次数，成功启动或运行较长时间不会重置预算，`start_seconds` 字段保留兼容。
 

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/ioutil"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -51,89 +52,108 @@ func postForm(pathname string, data url.Values) (r JSONResponse, err error) {
 }
 
 func actionStartServer(c *cli.Context) error {
-	if c.Bool("foreground") && os.Getenv("GOPM_WORKER") != "1" {
+	if c.Bool("foreground") {
+		if guardianEnabled() {
+			return serveGopm()
+		}
 		return runGuardianWithRecovery(activeConfigPath, c.Bool("resume"))
 	}
-	addr := cfg.Server.Addr
-	if c.Bool("foreground") {
-		suv, router, err := newSupervisorHandler()
-		if err != nil {
-			return err
+	return startServerInBackground(c.Bool("resume"))
+}
+
+func serveGopm() error {
+	recoveryID := workerRecoveryID()
+	if recoveryID != "" {
+		log.Print("gopm: unclean previous exit; review historical ownership records; manual program and job operations are available")
+	}
+	suv, router, err := newSupervisorHandler()
+	if err != nil {
+		log.Print("gopm: could not load the program configuration")
+		return err
+	}
+	suv.recoveryID = recoveryID
+	hdlr, err := configureControlServer(suv, router)
+	if err != nil {
+		log.Print("gopm: could not initialize the control server")
+		return err
+	}
+	listener, err := openConfigListener()
+	if err != nil {
+		log.Print("gopm: could not bind the management listener")
+		return err
+	}
+	defer func() {
+		if listener != nil {
+			_ = listener.Close()
 		}
-		hdlr, err := configureControlServer(suv, router)
-		if err != nil {
-			return err
+	}()
+	stopGuardian, err := workerStartGuardian(suv.controlProbe)
+	if err != nil {
+		log.Print("gopm: could not register the worker control probe")
+		return err
+	}
+	defer stopGuardian()
+	suv.catchExitSignal()
+	if startupErr := suv.AutoStartPrograms(); startupErr != nil {
+		log.Printf("gopm: automatic program startup skipped: %s", startupErr)
+		if pending, ok := listener.(*pendingConfigListener); ok && pending.next.Server.Addr != pending.previousAddress {
+			_ = listener.Close()
+			listener, err = net.Listen("tcp", pending.previousAddress)
 		}
-		listener, err := openConfigListener()
-		if err != nil {
-			return err
-		}
-		defer func() {
-			if listener != nil {
-				_ = listener.Close()
-			}
-		}()
-		stopGuardian, err := workerStartGuardian(suv.controlProbe)
-		if err != nil {
-			return err
-		}
-		defer stopGuardian()
-		suv.catchExitSignal()
-		if err := suv.AutoStartPrograms(); err != nil {
-			return err
-		}
+	} else {
 		listener, err = finalizeConfigListener(listener)
-		if err != nil {
-			if cleanupErr := suv.Close(); cleanupErr != nil {
-				return cleanupErr
-			}
-			return err
-		}
-		addr = listener.Addr().String()
-		log.Printf("server listen on %v", addr)
-		server := &http.Server{Addr: addr, Handler: hdlr, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second}
-		err = server.Serve(listener)
-		cleanupErr := suv.Close()
-		if cleanupErr != nil {
+	}
+	if err != nil {
+		if cleanupErr := suv.Close(); cleanupErr != nil {
 			return cleanupErr
 		}
 		return err
-	} else {
-		if checkServerStatus() == nil {
-			fmt.Println("server is already running")
-			return nil
+	}
+	addr := listener.Addr().String()
+	log.Printf("server listen on %v", addr)
+	server := &http.Server{Addr: addr, Handler: hdlr, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second}
+	err = server.Serve(listener)
+	if cleanupErr := suv.Close(); cleanupErr != nil {
+		return cleanupErr
+	}
+	return err
+}
+
+func startServerInBackground(resume bool) error {
+	if checkServerStatus() == nil {
+		fmt.Println("server is already running")
+		return nil
+	}
+	logPath := filepath.Join(defaultGopmDir, "gopm.log")
+	logFd, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		log.Fatalf("create file %s failed: %v", logPath, err)
+	}
+	defer logFd.Close()
+	cmd := exec.Command(os.Args[0], "--conf", activeConfigPath, "start-server", "-f")
+	if resume {
+		cmd.Args = append(cmd.Args, "--resume")
+	}
+	cmd.Stdout = logFd
+	cmd.Stderr = logFd
+	err = cmd.Start()
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := atomicSave(filepath.Join(defaultGopmDir, "gopm.pid"), []byte(strconv.Itoa(cmd.Process.Pid))); err != nil {
+		cmd.Process.Kill()
+		cmd.Wait()
+		return err
+	}
+	select {
+	case err = <-GoFunc(cmd.Wait):
+		log.Fatalf("server started failed, %v", err)
+	case <-time.After(200 * time.Millisecond):
+		showAddr := cfg.Server.Addr
+		if strings.HasPrefix(showAddr, ":") {
+			showAddr = "0.0.0.0" + showAddr
 		}
-		logPath := filepath.Join(defaultGopmDir, "gopm.log")
-		logFd, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-		if err != nil {
-			log.Fatalf("create file %s failed: %v", logPath, err)
-		}
-		defer logFd.Close()
-		cmd := exec.Command(os.Args[0], "--conf", activeConfigPath, "start-server", "-f")
-		if c.Bool("resume") {
-			cmd.Args = append(cmd.Args, "--resume")
-		}
-		cmd.Stdout = logFd
-		cmd.Stderr = logFd
-		err = cmd.Start()
-		if err != nil {
-			log.Fatal(err)
-		}
-		if err := atomicSave(filepath.Join(defaultGopmDir, "gopm.pid"), []byte(strconv.Itoa(cmd.Process.Pid))); err != nil {
-			cmd.Process.Kill()
-			cmd.Wait()
-			return err
-		}
-		select {
-		case err = <-GoFunc(cmd.Wait):
-			log.Fatalf("server started failed, %v", err)
-		case <-time.After(200 * time.Millisecond):
-			showAddr := addr
-			if strings.HasPrefix(addr, ":") {
-				showAddr = "0.0.0.0" + addr
-			}
-			fmt.Printf("server started, listening on %s\n", showAddr)
-		}
+		fmt.Printf("server started, listening on %s\n", showAddr)
 	}
 	return nil
 }

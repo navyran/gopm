@@ -87,9 +87,18 @@ func (s *Supervisor) failCleanup(err error) {
 	_ = s.persistOperation()
 }
 
+func (s *Supervisor) runtimeSnapshotPath() string {
+	if s.recoveryID != "" {
+		// Each unclean exit starts a new snapshot so it cannot replay intents
+		// belonging to processes whose cleanup was never confirmed.
+		return filepath.Join(s.ConfigDir, "runtime-recovery-"+s.recoveryID+".json")
+	}
+	return filepath.Join(s.ConfigDir, "runtime.json")
+}
+
 // persistOperation 更新事务阶段并保留清理前保存的运行意图。
 func (s *Supervisor) persistOperation() error {
-	path := filepath.Join(s.ConfigDir, "runtime.json")
+	path := s.runtimeSnapshotPath()
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return err
@@ -128,19 +137,22 @@ func (s *Supervisor) saveIntentOverrides(overrides map[string]bool) error {
 	if err != nil {
 		return err
 	}
-	return atomicSave(filepath.Join(s.ConfigDir, "runtime.json"), data)
+	return atomicSave(s.runtimeSnapshotPath(), data)
 }
 func (s *Supervisor) restoreIntent() (bool, error) {
 	if os.Getenv("GOPM_RECOVERY") != "1" {
 		return false, nil
 	}
-	data, err := os.ReadFile(filepath.Join(s.ConfigDir, "runtime.json"))
+	data, err := os.ReadFile(s.runtimeSnapshotPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return false, errors.New("runtime snapshot is missing")
+	}
 	if err != nil {
-		return false, err
+		return false, errors.New("could not read runtime snapshot")
 	}
 	var state runtimeSnapshot
 	if err = json.Unmarshal(data, &state); err != nil {
-		return false, err
+		return false, errors.New("invalid runtime snapshot JSON")
 	}
 	if state.Version != 1 {
 		return false, errors.New("unsupported runtime snapshot version")
@@ -151,17 +163,29 @@ func (s *Supervisor) restoreIntent() (bool, error) {
 	if state.Operation.Phase == "restart_failed" {
 		return false, errors.New("previous generation cleanup failed; inspect guardian state")
 	}
+	programs := s.procs()
+	intent := make(map[string]bool, len(programs))
+	for _, p := range programs {
+		intent[p.Name] = state.Desired[p.Name]
+	}
 	s.mu.Lock()
+	prior := s.restart
 	s.restart = state.Operation
 	s.restart.Generation++
 	s.restart.Phase = "ready"
 	s.mu.Unlock()
-	for _, p := range s.procs() {
-		if state.Desired[p.Name] {
+	if err := s.saveIntentOverrides(intent); err != nil {
+		s.mu.Lock()
+		s.restart = prior
+		s.mu.Unlock()
+		return false, errors.New("could not save restored runtime intent")
+	}
+	for _, p := range programs {
+		if intent[p.Name] {
 			p.Operate(StartEvent)
 		}
 	}
-	return true, s.snapshotIntent()
+	return true, nil
 }
 
 // drain 先冻结写入口与重试，再并行等待每个实例的真实清理结果。

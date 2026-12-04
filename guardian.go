@@ -2,14 +2,12 @@ package main
 
 import (
 	"context"
+
 	"github.com/navyran/gopm/internal/guardian"
 	"github.com/navyran/gopm/internal/managedcmd"
 )
 
 func guardianEnabled() bool { return guardian.Enabled() }
-func runGuardian(configPath string) error {
-	return runGuardianWithRecovery(configPath, false)
-}
 
 // runGuardianWithRecovery 由显式 --resume 启用快照恢复，普通启动仍沿用 start_auto。
 func runGuardianWithRecovery(configPath string, resume bool) error {
@@ -25,6 +23,7 @@ func workerRequestRestartOperation(operationID string) error {
 func workerRequestShutdown() error      { return guardian.Request("/shutdown", guardian.Ownership{}, "") }
 func workerGuardianGeneration() uint64  { return guardian.Generation() }
 func workerGuardianOperationID() string { return guardian.OperationID() }
+func workerRecoveryID() string          { return guardian.RecoveryID() }
 
 // workerStartGuardian must be called before any AutoStart or webhook execution.
 // A controlProbe must use the Supervisor's actual control lock/lifecycle path.

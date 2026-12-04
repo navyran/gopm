@@ -88,7 +88,7 @@ func main() {
 				},
 				cli.BoolFlag{
 					Name:  "resume",
-					Usage: "restore the saved running/stopped state; refuse a missing or mismatched snapshot",
+					Usage: "restore the saved running/stopped state if the snapshot is valid",
 				},
 				cli.StringFlag{
 					Name:  "conf, c",

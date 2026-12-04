@@ -116,15 +116,6 @@ func TestWorkerReplacement(t *testing.T) {
 		})
 	}
 }
-func TestDirtyLedgerBlocksLaunch(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "conf")
-	if e := os.WriteFile(path+".guardian.json", []byte(`{"dirty":true,"generation":7}`), 0600); e != nil {
-		t.Fatal(e)
-	}
-	if e := Run(context.Background(), path, testPolicy()); e == nil {
-		t.Fatal("unclean guardian exit permitted a replacement")
-	}
-}
 func TestInstanceLock(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "lock")
 	unlock, e := instanceLock(path)

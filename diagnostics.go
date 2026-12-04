@@ -24,5 +24,5 @@ func (s *Supervisor) hDiagnostics(w http.ResponseWriter, r *http.Request) {
 		instances = append(instances, instance{p.Name, p.PID(), p.State(), p.Desired()})
 	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{"workerPID": os.Getpid(), "generation": workerGuardianGeneration(), "goroutines": runtime.NumGoroutine(), "subscriptions": s.eventB.ListenerCount(), "droppedEvents": s.eventB.Dropped(), "draining": s.isDraining(), "programs": instances})
+	json.NewEncoder(w).Encode(map[string]interface{}{"workerPID": os.Getpid(), "generation": workerGuardianGeneration(), "goroutines": runtime.NumGoroutine(), "subscriptions": s.eventB.ListenerCount(), "droppedEvents": s.eventB.Dropped(), "draining": s.isDraining(), "ownershipReviewPending": s.recoveryID != "", "programs": instances})
 }

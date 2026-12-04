@@ -10,12 +10,27 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
 func Enabled() bool       { return os.Getenv("GOPM_WORKER") == "1" }
 func Generation() uint64  { n, _ := strconv.ParseUint(os.Getenv("GOPM_GENERATION"), 10, 64); return n }
 func OperationID() string { return os.Getenv("GOPM_OPERATION_ID") }
+
+func RecoveryID() string {
+	id := os.Getenv("GOPM_GUARDIAN_RECOVERY_ID")
+	if validRecoveryID(id) {
+		return id
+	}
+	return ""
+}
+
+func validRecoveryID(id string) bool {
+	return id != "" && !strings.ContainsFunc(id, func(r rune) bool {
+		return !(r >= 'A' && r <= 'Z' || r >= '2' && r <= '7')
+	})
+}
 
 // Request must succeed before a gated child is permitted to execute.
 func Request(path string, owner Ownership, operationID string) error {

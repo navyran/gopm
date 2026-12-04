@@ -41,8 +41,9 @@ func init() {
 }
 
 type Supervisor struct {
-	ConfigDir string
-	configAPI *configAPI
+	ConfigDir  string
+	configAPI  *configAPI
+	recoveryID string
 
 	names           []string // order of programs
 	pgMap           map[string]Program
@@ -973,15 +974,16 @@ func (s *Supervisor) AutoStartPrograms() error {
 	} else if restored {
 		return nil
 	}
-	intent := make(map[string]bool)
-	for _, proc := range s.procs() {
-		intent[proc.Name] = proc.StartAuto
+	programs := s.procs()
+	intent := make(map[string]bool, len(programs))
+	for _, proc := range programs {
+		intent[proc.Name] = s.recoveryID == "" && proc.StartAuto
 	}
 	if err := s.saveIntentOverrides(intent); err != nil {
-		return err
+		return errors.New("could not save initial runtime intent")
 	}
-	for _, proc := range s.procs() {
-		if proc.StartAuto {
+	for _, proc := range programs {
+		if intent[proc.Name] {
 			proc.Operate(StartEvent)
 		}
 	}

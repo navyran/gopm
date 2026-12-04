@@ -304,7 +304,7 @@ func (api *configAPI) restoreInterruptedConfig() error {
 	if os.Getenv("GOPM_RECOVERY") != "1" {
 		return nil
 	}
-	data, err := os.ReadFile(filepath.Join(api.s.ConfigDir, "runtime.json"))
+	data, err := os.ReadFile(api.s.runtimeSnapshotPath())
 	if err != nil {
 		return nil // Supervisor validates the recovery file during startup.
 	}

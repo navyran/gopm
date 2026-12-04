@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/axgle/pinyin"
@@ -504,6 +506,17 @@ func (p *Process) run(ctx context.Context, done *processCompletion) {
 			p.cmd = cmd
 			p.mu.Unlock()
 			err = cmd.Start()
+			if err != nil {
+				// Process errors may include paths or command arguments from the configuration.
+				var code syscall.Errno
+				if errors.As(err, &code) {
+					log.Warnf("program %q could not start (OS error %d)", p.Name, code)
+				} else {
+					log.Warnf("program %q could not start; command launch or ownership registration failed", p.Name)
+				}
+			}
+		} else {
+			log.Warnf("program %q could not start: %s", p.Name, err)
 		}
 		if err == nil {
 			p.transition(Running)
@@ -526,7 +539,11 @@ func (p *Process) run(ctx context.Context, done *processCompletion) {
 						p.transition(Stopped)
 					}
 					return
-				case err = <-exited:
+				case err := <-exited:
+					var exit *exec.ExitError
+					if errors.As(err, &exit) && ctx.Err() == nil {
+						log.Warnf("program %q exited with code %d; see its output log", p.Name, exit.ExitCode())
+					}
 					// The shell may have exited while descendants still own the group.
 					if cleanupErr := cmd.Stop(0); cleanupErr != nil {
 						finalErr = cleanupErr
