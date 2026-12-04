@@ -10,7 +10,7 @@ const keyPath = id => `/keys/${pathPart(id)}`;
 const lines = value => value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
 const capitalized = value => value ? value[0].toUpperCase() + value.slice(1) : 'Unknown';
 const displayEnum = value => t(capitalized(value?.replaceAll('_', ' ')));
-const pages = new Set(['apps', 'settings', 'security', 'keys', 'backup']);
+const pages = new Set(['apps', 'processes', 'ports', 'settings', 'security', 'keys', 'backup']);
 const scopes = ['apps:read', 'apps:operate', 'logs:read', 'apps:configure', 'apps:register', 'jobs:run', 'instance:operate'];
 const terminalStates = new Set(['succeeded', 'failed', 'interrupted', 'cancelled', 'canceled', 'timed_out']);
 const statusClasses = {
@@ -159,6 +159,11 @@ const statusMessages = {
     503: t('The instance is temporarily unavailable. Try again shortly.'),
 };
 
+const loginForbiddenMessages = new Map([
+    ['default password requires local login', t('The default password only works on the host running gopm. Open the console at localhost or 127.0.0.1 and change the password under Security before signing in remotely.')],
+    ['invalid request origin', t('The sign-in address did not match the address received by gopm. Open the console directly or check that your reverse proxy preserves the original Host header.')],
+]);
+
 class APIError extends Error {
     constructor(status, safeMessage) {
         super(safeMessage || statusMessages[status] || t('The request failed. Try again shortly.'));
@@ -167,6 +172,7 @@ class APIError extends Error {
 }
 
 async function api(path, {method = 'GET', body, jsonBody = JSON.stringify(body), headers = {}, format = 'json', recover = true} = {}) {
+    const generation = managementVersion;
     const requestHeaders = new Headers(headers);
     if (method !== 'GET' && auth.csrf) requestHeaders.set('X-CSRF-Token', auth.csrf);
     if (jsonBody !== undefined) requestHeaders.set('Content-Type', 'application/json');
@@ -180,9 +186,15 @@ async function api(path, {method = 'GET', body, jsonBody = JSON.stringify(body),
         throw new APIError(0, t('Could not connect to gopm. Check the connection and try again.'));
     }
     if (!response.ok) {
-        if (response.status === 401 && recover && auth.authenticated) await recoverSession();
-        const payload = response.headers.get('Content-Type')?.includes('application/json') ? await response.json().catch(() => ({})) : {};
-        const error = new APIError(response.status, safeDetail(payload?.error));
+        if (response.status === 401 && recover && auth.authenticated && generation === managementVersion) await recoverSession();
+        const contentType = response.headers.get('Content-Type');
+        const payload = contentType?.includes('application/json') ? await response.json().catch(() => ({})) : {};
+        let safeMessage = safeDetail(payload?.error);
+        if (path === '/auth/login' && method === 'POST' && response.status === 403) {
+            const detail = contentType?.split(';', 1)[0] === 'text/plain' ? await response.text().catch(() => '') : '';
+            safeMessage = loginForbiddenMessages.get(detail.trim()) || t('Sign-in was blocked. Open the gopm console directly and try again.');
+        }
+        const error = new APIError(response.status, safeMessage);
         if (Number.isSafeInteger(payload?.version)) error.currentVersion = payload.version;
         if (payload?.applyStatus === 'failed') error.applyFailed = safeDetail(payload.applyError, t('The configuration was saved, but could not be applied.'));
         throw error;
@@ -289,7 +301,10 @@ function confirmAction(title, text, label, danger = false, items = [], note = ''
 }
 
 async function refreshAuth() {
-    auth = await api('/auth/status', {recover: false});
+    const generation = managementVersion;
+    const status = await api('/auth/status', {recover: false});
+    if (generation !== managementVersion) return auth;
+    auth = status;
     if (auth.authenticated && updates && !byId('workspace').hidden) startUpdateCheck();
     return auth;
 }
@@ -303,6 +318,7 @@ function clearManagement() {
     settingsLoad++;
     keysLoad++;
     importGeneration++;
+    clearHostViews();
     appList = [];
     appActionPending = false;
     selectedApps.clear();
@@ -348,7 +364,7 @@ function entry(mode) {
     byId('entry-title').textContent = setup ? t('Set up an administrator') : t('Sign in');
     byId('entry-description').textContent = setup ? t('Use at least 7 characters. Numbers alone are fine. Creating the account enables protection immediately.') : t('Enter your gopm administrator credentials.');
     byId('entry-submit').textContent = setup ? t('Create administrator') : t('Sign in');
-    byId('default-credentials').hidden = setup || !auth.defaultCredentials;
+    byId('default-credentials').hidden = setup || !auth.protected;
     byId('entry').hidden = false;
     byId('workspace').hidden = true;
     form.elements.username.focus();
@@ -405,7 +421,9 @@ async function recoverSession() {
 }
 
 async function requireRecent() {
+    const generation = managementVersion;
     await refreshAuth();
+    if (generation !== managementVersion) return false;
     if (!auth.authenticated) {
         displayAuth();
         throw new APIError(401);
@@ -424,8 +442,9 @@ async function requireRecent() {
                 form.reset();
                 values.delete('password');
             }
+            if (generation !== managementVersion) return;
             await refreshAuth();
-            finish(true);
+            if (generation === managementVersion) finish(Boolean(auth.authenticated));
         }, target);
         return form;
     });
@@ -455,7 +474,7 @@ onSubmit(byId('entry-form'), async values => {
 
 byId('logout').addEventListener('click', event => void perform(event.currentTarget, async () => {
     await api('/auth/logout', {method: 'POST', body: {}});
-    auth = {protected: true, defaultCredentials: auth.defaultCredentials};
+    auth = {protected: true};
     history.replaceState(null, '', controlURL('/login'));
     displayAuth();
     message(t('Signed out.'));
@@ -492,7 +511,7 @@ byId('revoke-sessions').addEventListener('click', event => void perform(event.cu
     if (!await confirmAction(t('Revoke all sessions'), t('All browsers must sign in again, including this one.'), t('Revoke all sessions'), true)) return;
     if (!await requireRecent()) return;
     await api('/auth/sessions', {method: 'DELETE'});
-    auth = {protected: true, defaultCredentials: auth.defaultCredentials};
+    auth = {protected: true};
     history.replaceState(null, '', controlURL('/login'));
     displayAuth();
     message(t('All sessions revoked.'));
@@ -514,6 +533,7 @@ function showPage() {
     }
     if (page === 'settings') void perform(null, loadSettings);
     if (page === 'keys') void perform(null, loadKeys);
+    if (hostViews[page]) void loadHostView(page);
 }
 
 window.addEventListener('hashchange', showPage);
@@ -721,6 +741,180 @@ function table(headers, rows, className = 'table-wrap') {
     grid.append(head, body);
     wrap.append(grid);
     return wrap;
+}
+
+const hostPageSize = 50;
+const pendingHostStops = new Set();
+const hostViews = {
+    processes: {
+        rows: null, offset: 0, load: 0,
+        title: t('Host processes'),
+        columns: [t('PID'), t('Parent PID'), t('Name'), t('Started at'), t('Memory (bytes)'), t('Status'), t('Actions')],
+        filter: byId('include-managed-processes'),
+        matches: (process, query, filter) => (filter.checked || !process.managed) && hostMatch(query, process.pid, process.name),
+        cells: process => [process.pid, process.parentPid, process.name || t('Unknown'), dateText(process.startedAt),
+            process.memoryBytes?.toLocaleString(language), process.managed ? t('Protected by gopm') : t('External process'), hostStopButton(process)],
+        empty: t('No processes match the current filters.'),
+        partial: t('The process list may be incomplete.'),
+    },
+    ports: {
+        rows: null, offset: 0, load: 0,
+        title: t('Listening ports'),
+        columns: [t('Protocol'), t('Address family'), t('Address'), t('Port'), t('PID'), t('Process name')],
+        filter: byId('ports-protocol'),
+        matches: (port, query, filter) => (!filter.value || port.protocol === filter.value) &&
+            hostMatch(query, port.port, port.address, port.pid || null, port.name),
+        cells: port => [port.protocol.toUpperCase(), port.family === 'ipv6' ? 'IPv6' : 'IPv4',
+            element('code', port.address), port.port, port.pid || null, port.pid ? port.name || t('Unknown') : t('Unknown owner')],
+        empty: t('No listening ports match the current filters.'),
+        partial: t('The port list may be incomplete.'),
+    },
+};
+
+function hostMatch(query, ...fields) {
+    return !query || fields.some(value => String(value ?? '').toLowerCase().includes(query));
+}
+
+function clearHostViews() {
+    pendingHostStops.clear();
+    byId('include-managed-processes').checked = false;
+    byId('ports-protocol').value = '';
+    message('', false, byId('process-stop-notice'));
+    for (const [kind, view] of Object.entries(hostViews)) {
+        view.load++;
+        view.rows = null;
+        view.offset = 0;
+        byId(`search-${kind}`).value = '';
+        byId(`refresh-${kind}`).disabled = false;
+        message('', false, byId(`${kind}-notice`));
+        renderHostView(kind);
+    }
+}
+
+async function loadHostView(kind) {
+    if (!auth.authenticated || byId('workspace').hidden) return;
+    const view = hostViews[kind];
+    const control = byId(`refresh-${kind}`);
+    if (control.disabled) return;
+    const generation = ++view.load;
+    const notice = byId(`${kind}-notice`);
+    control.disabled = true;
+    message(t('Loading…'), false, notice);
+    try {
+        const result = await api(`/host/${kind}`);
+        if (generation !== view.load) return;
+        if (!Array.isArray(result?.[kind])) throw new APIError(0, t('gopm returned an unexpected response.'));
+        view.rows = result[kind];
+        renderHostView(kind);
+        message(result.partial ? view.partial : '', false, notice);
+    } catch (error) {
+        if (generation !== view.load) return;
+        view.rows = null;
+        renderHostView(kind);
+        let text = error instanceof APIError ? error.message : t('The action could not be completed.');
+        if (error.status === 403) {
+            text = auth.local ? t('Set up an administrator in Security to view host processes and ports.') :
+                t('Sign in as an administrator to view host processes and ports.');
+        }
+        message(text, true, notice);
+    } finally {
+        if (generation === view.load) control.disabled = false;
+    }
+}
+
+function renderHostView(kind) {
+    const view = hostViews[kind];
+    const query = byId(`search-${kind}`).value.trim().toLowerCase();
+    const matches = view.rows?.filter(row => view.matches(row, query, view.filter)) ?? [];
+    const target = byId(`${kind}-results`);
+    byId(`${kind}-pager`).hidden = !matches.length;
+    const range = byId(`${kind}-range`);
+    if (!matches.length) {
+        range.textContent = '';
+        if (view.rows) empty(target, view.empty);
+        else target.replaceChildren();
+        return;
+    }
+    const lastOffset = Math.floor((matches.length - 1) / hostPageSize) * hostPageSize;
+    view.offset = Math.min(view.offset, lastOffset);
+    const end = Math.min(view.offset + hostPageSize, matches.length);
+    range.textContent = t('Showing {0}–{1} of {2}', view.offset + 1, end, matches.length);
+    byId(`${kind}-previous`).disabled = view.offset === 0;
+    byId(`${kind}-next`).disabled = end === matches.length;
+    const grid = table(view.columns, matches.slice(view.offset, end).map(view.cells), 'table-wrap host-table');
+    grid.tabIndex = 0;
+    grid.setAttribute('role', 'region');
+    grid.setAttribute('aria-label', view.title);
+    target.replaceChildren(grid);
+}
+
+for (const [kind, view] of Object.entries(hostViews)) {
+    const applyFilters = () => {
+        view.offset = 0;
+        renderHostView(kind);
+    };
+    byId(`refresh-${kind}`).addEventListener('click', () => {
+        if (kind === 'processes' && !byId('refresh-processes').disabled) message('', false, byId('process-stop-notice'));
+        return loadHostView(kind);
+    });
+    byId(`search-${kind}`).addEventListener('input', applyFilters);
+    view.filter.addEventListener('change', applyFilters);
+    for (const [direction, delta] of [['previous', -hostPageSize], ['next', hostPageSize]]) {
+        const control = byId(`${kind}-${direction}`);
+        control.addEventListener('click', () => {
+            if (control.disabled) return;
+            view.offset += delta;
+            renderHostView(kind);
+        });
+    }
+}
+
+const hostStopErrors = {
+    403: t('Stopping this process requires permission or recent password verification.'),
+    409: t('The process exited, changed, or is protected by gopm. Refresh the list before trying again.'),
+    503: t('Stopping host processes is unavailable on this host.'),
+};
+
+function hostStopButton(process) {
+    const {pid, name, startedAt, managed, canStop} = process;
+    if (managed || !canStop || !Number.isSafeInteger(pid) || pid <= 0 || !Number.isSafeInteger(startedAt) || startedAt <= 0) return null;
+    const label = t('{0} (PID {1})', name || t('Unknown'), pid);
+    const control = button(t('Stop'), null, 'danger');
+    control.disabled = pendingHostStops.has(pid);
+    control.setAttribute('aria-label', t('Stop {0}', label));
+    control.addEventListener('click', () => stopHostProcess(pid, startedAt, label, control));
+    return control;
+}
+
+async function stopHostProcess(pid, startedAt, label, control) {
+    const generation = managementVersion;
+    const stillViewing = () => generation === managementVersion && page === 'processes' &&
+        auth.authenticated && !byId('workspace').hidden;
+    if (control.disabled || pendingHostStops.has(pid) || !stillViewing()) return;
+    const notice = byId('process-stop-notice');
+    message('', false, notice);
+    pendingHostStops.add(pid);
+    control.disabled = true;
+    try {
+        const confirmed = await confirmAction(t('Stop process'), t('Request to stop {0}?', label), t('Stop process'), true, [],
+            t('On Windows, the process is terminated immediately. On Unix, the process receives a termination request and may take time to exit.'));
+        if (!confirmed || !stillViewing() || !await requireRecent() || !stillViewing()) return;
+        await api(`/host/processes/${pid}/stop`, {method: 'POST', body: {startedAt}});
+        if (generation !== managementVersion) return;
+        message(t('Stop requested for {0}.', label), false, notice);
+    } catch (error) {
+        if (generation === managementVersion) {
+            message(error instanceof APIError ? hostStopErrors[error.status] || error.message : t('The action could not be completed.'), true, notice);
+        }
+        return;
+    } finally {
+        if (generation === managementVersion) {
+            pendingHostStops.delete(pid);
+            if (control.isConnected) control.disabled = false;
+            else renderHostView('processes');
+        }
+    }
+    await loadHostView('processes');
 }
 
 let auditLoad = 0;

@@ -31,6 +31,49 @@ type OwnershipHooks struct {
 var hookMu sync.RWMutex
 var defaultHooks OwnershipHooks
 
+var activeOwners = struct {
+	sync.RWMutex
+	entries map[Ownership]int
+}{entries: make(map[Ownership]int)}
+
+// OwnsPID checks active process groups or Jobs, including descendants whose
+// original parent has already exited. A lookup error must not permit a stop.
+func OwnsPID(pid int) (bool, error) {
+	activeOwners.RLock()
+	defer activeOwners.RUnlock()
+	if len(activeOwners.entries) == 0 {
+		return false, nil
+	}
+	return ownsPID(pid, activeOwners.entries)
+}
+
+func (c *Command) registerOwner() error {
+	if c.Hooks.Register != nil {
+		if err := c.Hooks.Register(c.owner); err != nil {
+			return err
+		}
+	}
+	activeOwners.Lock()
+	activeOwners.entries[c.owner]++
+	activeOwners.Unlock()
+	c.tracked = true
+	return nil
+}
+
+func (c *Command) untrackOwner() {
+	if !c.tracked {
+		return
+	}
+	c.tracked = false
+	activeOwners.Lock()
+	defer activeOwners.Unlock()
+	if activeOwners.entries[c.owner] == 1 {
+		delete(activeOwners.entries, c.owner)
+	} else {
+		activeOwners.entries[c.owner]--
+	}
+}
+
 func SetOwnershipHooks(h OwnershipHooks) { hookMu.Lock(); defaultHooks = h; hookMu.Unlock() }
 
 type Command struct {
@@ -42,6 +85,7 @@ type Command struct {
 	waitErr  error
 	pid      atomic.Int64
 	owner    Ownership
+	tracked  bool
 	released bool
 	platform platformState
 }
@@ -186,6 +230,7 @@ func (c *Command) release() {
 	if !c.released {
 		c.released = true
 		c.pid.Store(0)
+		c.untrackOwner()
 		c.closePlatform()
 		if c.Hooks.Released != nil {
 			c.Hooks.Released(c.owner)

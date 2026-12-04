@@ -43,9 +43,7 @@ func (c *Command) start() error {
 		return err
 	}
 	c.owner = Ownership{PID: c.Process.Pid, GroupID: c.Process.Pid}
-	if c.Hooks.Register != nil {
-		err = c.Hooks.Register(c.owner)
-	}
+	err = c.registerOwner()
 	if err == nil {
 		_, err = w.Write([]byte("run\n"))
 	}
@@ -55,6 +53,7 @@ func (c *Command) start() error {
 		if empty, _ := c.empty(); empty {
 			c.release()
 		}
+		c.untrackOwner()
 		c.owner = Ownership{}
 		return err
 	}
@@ -82,6 +81,15 @@ func (c *Command) empty() (bool, error) {
 	}
 	return false, err
 }
+func ownsPID(pid int, owners map[Ownership]int) (bool, error) {
+	group, err := syscall.Getpgid(pid)
+	if err != nil {
+		return false, err
+	}
+	_, ok := owners[Ownership{PID: group, GroupID: group}]
+	return ok, nil
+}
+
 func (c *Command) closePlatform() {}
 func (c *Command) SetUser(name string) error {
 	u, err := user.Lookup(name)

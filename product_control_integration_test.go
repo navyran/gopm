@@ -150,7 +150,9 @@ func TestProductControlPlane(t *testing.T) {
 		if headers != nil {
 			req.Header = headers.Clone()
 		}
-		req.Header.Set("Origin", base)
+		if req.Header.Get("Origin") == "" {
+			req.Header.Set("Origin", base)
+		}
 		if payload != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
@@ -192,7 +194,15 @@ func TestProductControlPlane(t *testing.T) {
 	if err != nil || !savedAuth.disk.DefaultCredentials || !savedAuth.verifyPasswordLocked(defaultLogin.Username, defaultLogin.Password) {
 		t.Fatal("the default account should survive reloading the security store")
 	}
-	request(post, auth+"login", forwarded, defaultLogin, http.StatusForbidden)
+	_, refused := request(post, auth+"login", forwarded, defaultLogin, http.StatusForbidden)
+	if strings.TrimSpace(string(refused)) != "default password requires local login" {
+		t.Fatal("the login page needs a distinct reason when the default account requires local access")
+	}
+	mismatchedOrigin := http.Header{"Origin": {"https://other.example.test"}}
+	_, refused = request(post, auth+"login", mismatchedOrigin, defaultLogin, http.StatusForbidden)
+	if strings.TrimSpace(string(refused)) != "invalid request origin" {
+		t.Fatal("the login page needs a distinct reason when the request origin is rejected")
+	}
 	request(post, auth+"login", nil, controlCredentials{Username: defaultControlUsername, Password: "invalid-fixture-password"}, http.StatusUnauthorized)
 	credentials := map[string]string{"username": "fixture-admin", "password": "product-control-fixture-password"}
 	sessionHeader := func(res *http.Response) http.Header {

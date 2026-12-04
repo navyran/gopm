@@ -37,7 +37,10 @@
         <section id="entry" class="entry panel" aria-labelledby="entry-title" hidden>
             <h1 id="entry-title"><span data-i18n>Sign in</span></h1>
             <p id="entry-description" class="muted"></p>
-            <p id="default-credentials" class="muted" hidden><span data-i18n>Default username</span> <code>admin</code> · <span data-i18n>Default password</span> <code>12345678</code></p>
+            <div id="default-credentials" class="notice" hidden>
+                <p><span data-i18n>Default username</span> <code>admin</code> · <span data-i18n>Default password</span> <code>12345678</code></p>
+                <p data-i18n>On a new installation with unchanged credentials, use these on the gopm host via localhost or 127.0.0.1.</p>
+            </div>
             <form id="entry-form" class="stack" method="post">
                 <label><span data-i18n>Username</span><input name="username" autocomplete="username" maxlength="128" required></label>
                 <label><span data-i18n>Password</span><input name="password" type="password" autocomplete="current-password" maxlength="512" required></label>
@@ -48,6 +51,8 @@
         <div id="workspace" class="workspace" hidden>
             <nav class="navigation" aria-label="Control plane" data-i18n-aria-label>
                 <a href="#apps" data-page="apps"><span data-i18n>Applications</span></a>
+                <a href="#processes" data-page="processes"><span data-i18n>Host processes</span></a>
+                <a href="#ports" data-page="ports"><span data-i18n>Listening ports</span></a>
                 <a href="#settings" data-page="settings"><span data-i18n>Instance settings</span></a>
                 <a href="#security" data-page="security"><span data-i18n>Security</span></a>
                 <a href="#keys" data-page="keys"><span data-i18n>API Keys</span></a>
@@ -90,6 +95,47 @@
                         <div class="bar"><h2 id="operation-title"><span data-i18n>Operations &amp; jobs</span></h2><div class="actions"><button id="find-execution" type="button"><span data-i18n>Look up by ID</span></button><button id="refresh-operations" type="button" hidden><span data-i18n>Refresh results</span></button></div></div>
                         <div id="operations"></div>
                     </section>
+                </section>
+                <section id="page-processes" aria-labelledby="processes-title" hidden>
+                    <header class="page-header">
+                        <h1 id="processes-title" data-i18n>Host processes</h1>
+                        <button id="refresh-processes" type="button" data-i18n>Refresh</button>
+                    </header>
+                    <div id="process-stop-notice" class="notice" role="status" hidden></div>
+                    <div id="processes-notice" class="notice" role="status" hidden></div>
+                    <div class="sheet panel">
+                        <div class="actions host-filters">
+                            <label><span data-i18n>Search by PID or name</span><input id="search-processes" type="search"></label>
+                            <label class="checkbox"><input id="include-managed-processes" type="checkbox"><span data-i18n>Include processes protected by gopm</span></label>
+                        </div>
+                        <div id="processes-results"></div>
+                        <div id="processes-pager" class="bar host-pager" hidden>
+                            <span id="processes-range" class="muted" role="status"></span>
+                            <div class="actions"><button id="processes-previous" type="button" data-i18n>Previous page</button><button id="processes-next" type="button" data-i18n>Next page</button></div>
+                        </div>
+                    </div>
+                </section>
+                <section id="page-ports" aria-labelledby="ports-title" hidden>
+                    <header class="page-header">
+                        <div><h1 id="ports-title" data-i18n>Listening ports</h1><p class="muted" data-i18n>The ports and owners shown depend on the permissions of the account running gopm.</p></div>
+                        <button id="refresh-ports" type="button" data-i18n>Refresh</button>
+                    </header>
+                    <div id="ports-notice" class="notice" role="status" hidden></div>
+                    <div class="sheet panel">
+                        <div class="actions host-filters">
+                            <label><span data-i18n>Search by port, address, PID or name</span><input id="search-ports" type="search"></label>
+                            <label><span data-i18n>Protocol</span><select id="ports-protocol">
+                                <option value="" data-i18n>All protocols</option>
+                                <option value="tcp">TCP</option>
+                                <option value="udp">UDP</option>
+                            </select></label>
+                        </div>
+                        <div id="ports-results"></div>
+                        <div id="ports-pager" class="bar host-pager" hidden>
+                            <span id="ports-range" class="muted" role="status"></span>
+                            <div class="actions"><button id="ports-previous" type="button" data-i18n>Previous page</button><button id="ports-next" type="button" data-i18n>Next page</button></div>
+                        </div>
+                    </div>
                 </section>
                 <section id="page-settings" aria-labelledby="settings-title" hidden>
                     <header class="page-header"><div><h1 id="settings-title"><span data-i18n>Instance settings</span></h1><p class="muted"><span data-i18n>Manage the host configuration and defaults for applications.</span></p></div><button id="refresh-settings" type="button"><span data-i18n>Reload settings</span></button></header>

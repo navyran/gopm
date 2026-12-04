@@ -4,7 +4,7 @@
 
 GoPM supervises long-running processes on Linux, macOS and Windows. Use its web console to manage applications and inspect logs, or use the CLI and versioned HTTP API to automate operations.
 
-- Start, stop and restart applications. Inspect historical and live application logs.
+- Start, stop and restart applications. Inspect historical and live logs, host processes and listening ports.
 - Save configuration drafts, apply changes and roll back to earlier versions. Preview configuration imports and export redacted YAML.
 - Register job presets with fixed executables and typed parameters. Use scoped API keys to control which applications and operations an automation can access.
 - Run GoPM under a service manager. Its guardian supervises the worker and cleans up managed processes during shutdown or restart.

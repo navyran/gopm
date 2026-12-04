@@ -83,6 +83,8 @@ function fixture() {
         }
         get(name) { return this.values.get(name) ?? null; }
         has(name) { return this.values.has(name); }
+        delete(name) { this.values.delete(name); }
+        [Symbol.iterator]() { return this.values[Symbol.iterator](); }
     }
     const context = vm.createContext({document, Node: Element, FormData, EventSource, URLSearchParams, TextEncoder, TextDecoder, atob,
         Headers, queueMicrotask, setTimeout, clearTimeout, console,
@@ -99,11 +101,59 @@ function fixture() {
         if (path.includes('/logs')) return {data: 'first log line\n', hasMore: false, nextCursor: 'next'};
         return {appId: 'alpha', config: {displayName: 'Alpha', command: 'sleep 30', directory: '/', jobs: []}, savedVersion: 1, runningVersion: 1};
     };
+    const requestAPI = context.api;
     vm.runInContext('api = (...args) => fixtureApi(...args); appList = [fixtureApp]; auth = {authenticated: true};', context);
     const run = code => vm.runInContext(code, context);
     const find = (node, text) => node.children.find(child => child.tagName === 'BUTTON' && child.textContent === text) || node.children.map(child => find(child, text)).find(Boolean);
-    return {get, document, streams, context, run, find, Element};
+    return {get, document, streams, context, run, find, Element, requestAPI};
 }
+
+test('factory credential instructions appear on sign-in even when default login is unavailable', () => {
+    const f = fixture();
+    f.run('auth = {protected: true, defaultCredentials: true}; displayAuth();');
+    assert.equal(f.get('default-credentials').hidden, false);
+
+    f.run('auth = {protected: true, defaultCredentials: false}; displayAuth();');
+    assert.equal(f.get('default-credentials').hidden, false);
+
+    f.run('auth = {protected: false}; displayAuth();');
+    assert.equal(f.get('default-credentials').hidden, true);
+    assert.equal(f.get('entry-form').hidden, true);
+
+    f.run("location.pathname = '/login'; auth = {authenticated: true, local: true}; displayAuth();");
+    assert.equal(f.get('entry-form').dataset.mode, 'setup');
+    assert.equal(f.get('default-credentials').hidden, true);
+});
+
+test('sign-in tells the user how to resolve a forbidden response', async t => {
+    const cases = [
+        ['default password requires local login', 'The default password only works on the host running gopm. Open the console at localhost or 127.0.0.1 and change the password under Security before signing in remotely.'],
+        ['invalid request origin', 'The sign-in address did not match the address received by gopm. Open the console directly or check that your reverse proxy preserves the original Host header.'],
+        ['unrecognized refusal', 'Sign-in was blocked. Open the gopm console directly and try again.'],
+    ];
+    for (const [detail, expected] of cases) {
+        await t.test(detail, async () => {
+            const f = fixture();
+            f.context.api = f.requestAPI;
+            const requests = [];
+            f.context.fetch = async (path, options) => {
+                requests.push([path, options.method]);
+                return new Response(`${detail}\n`, {status: 403, headers: {'Content-Type': 'text/plain; charset=utf-8'}});
+            };
+            f.run('auth = {protected: true}; displayAuth();');
+            const form = f.get('entry-form');
+            const password = form.elements.password;
+            password.name = 'password';
+            password.value = 'fixture-password';
+            form.append(password);
+            await form.fire('submit', {submitter: f.get('entry-submit')});
+            await new Promise(resolve => setImmediate(resolve));
+            assert.deepEqual(requests, [['/api/v1/auth/login', 'POST']]);
+            assert.equal(f.get('notice').textContent, expected);
+            assert.equal(password.value, '');
+        });
+    }
+});
 
 test('configuration opens in a modal and closes without moving the list, returning keyboard focus', async () => {
     const f = fixture();
@@ -403,4 +453,204 @@ test('list removal closes a drawer opened for the same application while deletio
     await pending;
     assert.equal(f.get('app-drawer').open, false);
     assert.equal(f.get('app-details').children.length, 0);
+});
+
+test('host processes open from the hash, default to external processes and paginate filtered results', async () => {
+    const f = fixture();
+    const external = Array.from({length: 55}, (_, index) => ({pid: 100 + index, name: `External worker ${index}`, managed: false}));
+    const protectedProcess = {pid: 300, name: 'gopm', startedAt: 1750000000000, managed: true, canStop: true};
+    f.context.fixtureApi = async path => {
+        assert.equal(path, '/host/processes');
+        return {processes: [protectedProcess, ...external], partial: true};
+    };
+    f.run("location.hash = '#processes'; showPage();");
+    await nextTurn();
+    const results = f.get('processes-results');
+    const rows = () => results.children[0].children[0].children[1].children;
+    assert.equal(f.get('page-processes').hidden, false);
+    assert.equal(f.get('page-ports').hidden, true);
+    assert.equal(rows().length, 50);
+    assert.match(f.get('processes-notice').textContent, /may be incomplete/);
+    assert.equal(f.get('processes-range').textContent, 'Showing 1–50 of 55');
+    await f.get('processes-next').fire('click');
+    assert.equal(rows().length, 5);
+    assert.equal(f.get('processes-range').textContent, 'Showing 51–55 of 55');
+    assert.equal(f.get('processes-next').disabled, true);
+
+    const search = f.get('search-processes');
+    search.value = '300';
+    await search.fire('input');
+    assert.match(results.textContent, /No processes match/);
+    const filter = f.get('include-managed-processes');
+    filter.checked = true;
+    await filter.fire('change');
+    assert.equal(rows().length, 1);
+    assert.match(results.textContent, /gopm.*Protected by gopm/);
+    assert.equal(f.find(results, 'Stop'), undefined);
+
+    search.value = 'EXTERNAL WORKER 54';
+    await search.fire('input');
+    assert.match(results.textContent, /154.*External worker 54/);
+    assert.equal(f.get('processes-range').textContent, 'Showing 1–1 of 1');
+});
+
+test('listening ports show missing ownership and filter address, port, PID and name by protocol', async () => {
+    const f = fixture();
+    let fail = false;
+    f.context.fixtureApi = async path => {
+        assert.equal(path, '/host/ports');
+        if (fail) throw f.run('new APIError(503)');
+        return {ports: [
+            {protocol: 'tcp', family: 'ipv6', address: '::1', port: 8080, pid: 234, name: 'alpha'},
+            {protocol: 'udp', family: 'ipv4', address: '0.0.0.0', port: 53, pid: 0},
+        ], partial: true};
+    };
+    f.run("location.hash = '#ports'; showPage();");
+    await nextTurn();
+    const results = f.get('ports-results');
+    assert.match(results.textContent, /TCPIPv6::18080234alpha/);
+    assert.match(results.textContent, /UDPIPv40\.0\.0\.053—Unknown owner/);
+    assert.match(f.get('ports-notice').textContent, /may be incomplete/);
+    const search = f.get('search-ports');
+    for (const query of ['::1', '8080', '234', 'ALPHA']) {
+        search.value = query;
+        await search.fire('input');
+        assert.match(results.textContent, /alpha/);
+        assert.doesNotMatch(results.textContent, /Unknown owner/);
+    }
+    const protocol = f.get('ports-protocol');
+    protocol.value = 'udp';
+    await protocol.fire('change');
+    assert.match(results.textContent, /No listening ports match/);
+    search.value = '53';
+    await search.fire('input');
+    assert.match(results.textContent, /Unknown owner/);
+    fail = true;
+    await f.get('refresh-ports').fire('click');
+    assert.equal(results.children.length, 0);
+    assert.equal(f.get('ports-notice').classList.contains('error'), true);
+    assert.match(f.get('ports-notice').textContent, /temporarily unavailable/);
+});
+
+test('stopping an external process requires confirmation and password verification and sends its start time', async () => {
+    const f = fixture();
+    const process = {pid: 876, parentPid: 75, name: 'editor', startedAt: 1750000000123, memoryBytes: 2048, managed: false, canStop: true};
+    const requests = [];
+    let recent = false;
+    f.context.fixtureApi = async (path, options) => {
+        requests.push([path, options?.method, JSON.stringify(options?.body)]);
+        if (path === '/host/processes') return {processes: [process, {...process, pid: 877, startedAt: undefined}], partial: false};
+        if (path === '/auth/status') return {authenticated: true, protected: true, recent};
+        if (path === '/auth/reauthenticate') recent = true;
+    };
+    f.run("location.hash = '#processes'; showPage();");
+    await nextTurn();
+    const results = f.get('processes-results');
+    const stop = f.find(results, 'Stop');
+    assert.equal(stop.getAttribute('aria-label'), 'Stop editor (PID 876)');
+    const rows = results.children[0].children[0].children[1].children;
+    assert.equal(f.find(rows[1], 'Stop'), undefined);
+
+    const dialog = f.get('dialog-body');
+    let pending = stop.fire('click');
+    await nextTurn();
+    assert.match(dialog.textContent, /editor \(PID 876\).*On Windows, the process is terminated immediately.*On Unix/);
+    await f.find(dialog, 'Cancel').fire('click');
+    await pending;
+    assert.equal(requests.length, 1);
+
+    pending = stop.fire('click');
+    await nextTurn();
+    await f.find(dialog, 'Stop process').fire('click');
+    await nextTurn();
+    assert.equal(f.get('dialog-title').textContent, 'Verify your password');
+    assert.deepEqual(requests.map(([path]) => path), ['/host/processes', '/auth/status']);
+    const form = dialog.children[0];
+    form.children[0].children.at(-1).value = 'valid-password';
+    await form.fire('submit', {submitter: f.find(form, 'Verify password')});
+    await pending;
+    assert.deepEqual(requests.map(([path]) => path), ['/host/processes', '/auth/status', '/auth/reauthenticate',
+        '/auth/status', '/host/processes/876/stop', '/host/processes']);
+    assert.deepEqual(requests[4], ['/host/processes/876/stop', 'POST', '{"startedAt":1750000000123}']);
+    assert.equal(f.get('process-stop-notice').textContent, 'Stop requested for editor (PID 876).');
+});
+
+test('process stop failures show specific errors and never retry the POST', async () => {
+    const f = fixture();
+    let status;
+    let attempts = 0;
+    f.context.fixtureApi = async path => {
+        if (path === '/host/processes') return {processes: [{pid: 654, canStop: true, startedAt: 1750000000123}], partial: false};
+        if (path === '/auth/status') return {authenticated: true, protected: true, recent: true};
+        attempts++;
+        throw f.run(`new APIError(${status})`);
+    };
+    f.run("location.hash = '#processes'; showPage();");
+    await nextTurn();
+    const notice = f.get('process-stop-notice');
+    const dialog = f.get('dialog-body');
+    for (const [code, expected] of [[409, /exited, changed, or is protected/], [403, /requires permission or recent/], [503, /unavailable on this host/]]) {
+        status = code;
+        const pending = f.find(f.get('processes-results'), 'Stop').fire('click');
+        await nextTurn();
+        assert.match(dialog.textContent, /Unknown \(PID 654\)/);
+        await f.find(dialog, 'Stop process').fire('click');
+        await pending;
+        assert.equal(notice.classList.contains('error'), true);
+        assert.match(notice.textContent, expected);
+    }
+    assert.equal(attempts, 3);
+});
+
+test('logout clears both host views and discards late results and errors', async () => {
+    const f = fixture();
+    const deferred = new Map();
+    f.context.fixtureApi = async path => {
+        if (path === '/auth/logout') return;
+        return new Promise((resolve, reject) => deferred.set(path, {resolve, reject}));
+    };
+    f.run("location.hash = '#processes'; showPage(); location.hash = '#ports'; showPage();");
+    f.get('search-processes').value = 'old process';
+    f.get('include-managed-processes').checked = true;
+    f.get('search-ports').value = 'old port';
+    f.get('ports-protocol').value = 'tcp';
+    await f.get('logout').fire('click');
+    await nextTurn();
+    deferred.get('/host/processes').resolve({processes: [{pid: 123, name: 'old process'}], partial: true});
+    deferred.get('/host/ports').reject(f.run('new APIError(503)'));
+    await nextTurn();
+    assert.equal(f.get('workspace').hidden, true);
+    for (const kind of ['processes', 'ports']) {
+        assert.equal(f.get(`${kind}-results`).children.length, 0);
+        assert.equal(f.get(`${kind}-notice`).hidden, true);
+        assert.equal(f.get(`search-${kind}`).value, '');
+        assert.equal(f.get(`refresh-${kind}`).disabled, false);
+    }
+    assert.equal(f.get('include-managed-processes').checked, false);
+    assert.equal(f.get('ports-protocol').value, '');
+});
+
+test('logout during a stop permission check discards the old auth status and does not send a stop request', async () => {
+    const f = fixture();
+    const calls = [];
+    let finishAuth;
+    f.context.fixtureApi = async path => {
+        calls.push(path);
+        if (path === '/host/processes') return {processes: [{pid: 123, name: 'worker', canStop: true, startedAt: 1750000000123}]};
+        if (path === '/auth/status') return new Promise(resolve => { finishAuth = resolve; });
+    };
+    f.run("location.hash = '#processes'; showPage();");
+    await nextTurn();
+    const pending = f.find(f.get('processes-results'), 'Stop').fire('click');
+    await nextTurn();
+    await f.find(f.get('dialog-body'), 'Stop process').fire('click');
+    await nextTurn();
+    await f.get('logout').fire('click');
+    await nextTurn();
+    finishAuth({protected: true, authenticated: true, recent: true});
+    await pending;
+    assert.deepEqual(calls, ['/host/processes', '/auth/status', '/auth/logout']);
+    assert.equal(f.run('Boolean(auth.authenticated)'), false);
+    assert.equal(f.get('process-stop-notice').hidden, true);
+    assert.equal(f.get('processes-results').children.length, 0);
 });

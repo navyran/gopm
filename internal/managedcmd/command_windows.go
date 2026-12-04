@@ -64,6 +64,7 @@ func (c *Command) start() error {
 				c.release()
 			}
 		}
+		c.untrackOwner()
 		c.closePlatform()
 		c.owner = Ownership{}
 		return e
@@ -76,10 +77,8 @@ func (c *Command) start() error {
 		return abort(err)
 	}
 	c.owner = Ownership{PID: c.Process.Pid, JobHandle: uintptr(job)}
-	if c.Hooks.Register != nil {
-		if err = c.Hooks.Register(c.owner); err != nil {
-			return abort(err)
-		}
+	if err = c.registerOwner(); err != nil {
+		return abort(err)
 	}
 	// exec.Cmd closes the primary thread handle. NtResumeProcess resumes the
 	// still-suspended process only after Job assignment and guardian registration.
@@ -111,6 +110,28 @@ func (c *Command) empty() (bool, error) {
 	err := windows.QueryInformationJobObject(c.platform.job, windows.JobObjectBasicAccountingInformation, uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)), nil)
 	return info.ActiveProcesses == 0, err
 }
+
+var isProcessInJob = windows.NewLazySystemDLL("kernel32.dll").NewProc("IsProcessInJob")
+
+func ownsPID(pid int, owners map[Ownership]int) (bool, error) {
+	process, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+	if err != nil {
+		return false, err
+	}
+	defer windows.CloseHandle(process)
+	for owner := range owners {
+		var inJob uint32
+		ok, _, err := isProcessInJob.Call(uintptr(process), owner.JobHandle, uintptr(unsafe.Pointer(&inJob)))
+		if ok == 0 {
+			return false, err
+		}
+		if inJob != 0 {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (c *Command) closePlatform() {
 	if c.platform.job != 0 {
 		windows.CloseHandle(c.platform.job)

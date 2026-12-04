@@ -83,6 +83,7 @@ func configureControlServer(suv *Supervisor, handler http.Handler) (http.Handler
 		return queryUpdateReleases(ctx, newUpdateClient())
 	}}
 	router.HandleFunc("/api/v1/update", updates.serveHTTP).Methods(http.MethodGet)
+	registerHostAPI(router)
 	router.HandleFunc("/api/v1/openapi", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
 		http.ServeFileFS(w, r, embeddedAssets, "res/openapi.yaml")

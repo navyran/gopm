@@ -34,6 +34,7 @@ tags:
   - name: Jobs
   - name: Nodes
   - name: Instance Lifecycle
+  - name: Host
   - name: Webhooks
 paths:
   /api/v1/openapi:
@@ -119,6 +120,101 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/TextForbidden'}
         '502': {description: GitHub release check failed, content: {text/plain: {schema: {type: string}}}}
+  /api/v1/host/processes:
+    get:
+      tags: [Host]
+      operationId: listHostProcesses
+      summary: List processes visible to the gopm service account
+      security: [{sessionCookie: []}]
+      responses:
+        '200':
+          description: Process snapshot. Missing fields or an interrupted collection are indicated by partial.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [processes, partial]
+                properties:
+                  partial: {type: boolean}
+                  processes:
+                    type: array
+                    items:
+                      type: object
+                      required: [pid, managed, canStop]
+                      properties:
+                        pid: {type: integer, minimum: 1}
+                        parentPid: {type: integer, minimum: 1}
+                        name: {type: string}
+                        startedAt: {type: integer, description: Unix milliseconds}
+                        memoryBytes: {type: integer, description: Resident memory in bytes}
+                        managed: {type: boolean, description: The gopm worker, its parent or a process in a gopm-managed group or Job}
+                        canStop: {type: boolean, description: Eligible for a stop request, subject to operating system permissions}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/TextForbidden'}
+        '429': {description: A process snapshot is already being collected}
+        '503': {$ref: '#/components/responses/TextUnavailable'}
+  /api/v1/host/ports:
+    get:
+      tags: [Host]
+      operationId: listHostPorts
+      summary: List TCP listeners and unconnected UDP socket bindings on the host
+      description: Results reflect the service account's permissions and network namespace. An unknown owner has pid 0.
+      security: [{sessionCookie: []}]
+      responses:
+        '200':
+          description: Port snapshot with available owner information
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ports, partial]
+                properties:
+                  partial: {type: boolean}
+                  ports:
+                    type: array
+                    items:
+                      type: object
+                      required: [protocol, family, address, port, pid]
+                      properties:
+                        protocol: {type: string, enum: [tcp, udp]}
+                        family: {type: string, enum: [ipv4, ipv6]}
+                        address: {type: string}
+                        port: {type: integer, minimum: 1, maximum: 65535}
+                        pid: {type: integer, minimum: 0}
+                        name: {type: string}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/TextForbidden'}
+        '429': {description: A port snapshot is already being collected}
+        '503': {$ref: '#/components/responses/TextUnavailable'}
+  /api/v1/host/processes/{pid}/stop:
+    post:
+      tags: [Host]
+      operationId: stopHostProcess
+      summary: Request a stop for one external process
+      description: Requires recent authentication. Sends SIGTERM on macOS and Linux or requests immediate process termination on Windows. The response indicates that the request was sent.
+      security: [{sessionCookie: [], csrfToken: []}]
+      parameters:
+        - name: pid
+          in: path
+          required: true
+          schema: {type: integer, minimum: 2}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [startedAt]
+              properties:
+                startedAt: {type: integer, minimum: 1, description: The Unix-millisecond start time from the process snapshot}
+      responses:
+        '204': {description: Stop request sent}
+        '400': {$ref: '#/components/responses/TextBadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/TextForbidden'}
+        '409': {description: Process exited or changed, or is protected by gopm}
+        '415': {$ref: '#/components/responses/JSONRequired'}
+        '503': {$ref: '#/components/responses/TextUnavailable'}
   /api/v1/auth/status:
     get:
       tags: [Authentication]

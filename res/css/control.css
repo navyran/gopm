@@ -106,6 +106,13 @@ td .muted { display: block; font-size: .8rem; }
 .app-batch-results ul, .app-confirm-list { margin: .35rem 0 0; padding-inline-start: 1.35rem; }
 .app-batch-results li, .app-confirm-list li { overflow-wrap: anywhere; }
 .app-table th:first-child, .app-table td:first-child { width: 1%; }
+.host-filters, .host-pager { padding: .65rem .8rem; }
+.host-filters { align-items: flex-end; border-bottom: 1px solid var(--line); }
+.host-filters label:first-child { flex: 1 1 15rem; max-width: 26rem; }
+.host-filters .checkbox { align-items: center; min-height: 2.55rem; }
+.host-pager { border-top: 1px solid var(--line); font-size: .86rem; }
+.host-table td { overflow-wrap: anywhere; }
+.host-table th, #processes-results td:last-child { white-space: nowrap; }
 .sheet .item { padding: 1rem; }
 .item + .item { border-top: 1px solid var(--line); }
 .item-meta { display: flex; flex-wrap: wrap; gap: .25rem 1rem; color: var(--muted); font-size: .86rem; overflow-wrap: anywhere; }

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -165,6 +166,13 @@ func auditResource(path string) (string, string) {
 	}
 	if len(parts) >= 3 && parts[0] == "api" && parts[1] == "v1" {
 		switch parts[2] {
+		case "host":
+			if len(parts) == 6 && parts[3] == "processes" && parts[5] == "stop" {
+				if pid, err := strconv.ParseInt(parts[4], 10, 32); err == nil && pid > 1 {
+					return "host/processes/" + strconv.FormatInt(pid, 10) + "/stop", ""
+				}
+				return "host/processes/stop", ""
+			}
 		case "auth", "keys", "apps", "operations", "jobs", "settings", "config", "nodes":
 			return parts[2], ""
 		}
