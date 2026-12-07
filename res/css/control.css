@@ -112,6 +112,13 @@ td .muted { display: block; font-size: .8rem; }
 .app-name { font-weight: 700; }
 .app-batch-tools, .app-batch-results { padding: .65rem .8rem; border-bottom: 1px solid var(--line); }
 .app-batch-tools .checkbox { align-items: center; }
+.app-action-menu summary { cursor: pointer; white-space: nowrap; padding: .35rem .55rem; color: var(--accent-dark); }
+.app-table { overflow: visible; overflow-wrap: anywhere; }
+.app-action-menu { position: relative; }
+.app-menu-items { position: absolute; inset-inline-end: 0; top: 100%; z-index: 3; display: grid; width: max-content; min-width: 7rem; gap: .25rem; padding: .25rem; border: 1px solid var(--line); border-radius: .4rem; background: var(--paper); box-shadow: 0 .25rem .8rem #112b3d24; }
+@media (max-width: 48rem) { .app-table .app-menu-items { inset-inline: 0 auto; } }
+.app-menu-items button { text-align: start; border-color: transparent; }
+.app-menu-items button.danger { border-width: 1px 0 0; border-color: var(--line); border-radius: 0; }
 .app-batch-results ul, .app-confirm-list { margin: .35rem 0 0; padding-inline-start: 1.35rem; }
 .app-batch-results li, .app-confirm-list li { overflow-wrap: anywhere; }
 .app-table th:first-child, .app-table td:first-child { width: 1%; }

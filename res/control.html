@@ -82,14 +82,19 @@
                             <div id="app-batch-tools" class="bar app-batch-tools" hidden>
                                 <div class="actions">
                                     <label class="checkbox"><input id="select-all-apps" type="checkbox"><span data-i18n>Select all</span></label>
-                                    <span id="app-selection-count" class="muted" role="status"></span>
-                                    <button id="clear-app-selection" type="button"><span data-i18n>Clear selection</span></button>
                                 </div>
-                                <div class="actions" role="group" aria-label="Batch actions" data-i18n-aria-label>
-                                    <button id="batch-start" type="button"><span data-i18n>Batch start</span></button>
-                                    <button id="batch-stop" type="button"><span data-i18n>Batch stop</span></button>
-                                    <button id="batch-restart" type="button"><span data-i18n>Batch restart</span></button>
-                                    <button id="batch-remove" type="button" class="danger"><span data-i18n>Batch remove</span></button>
+                                <div id="app-selection-tools" class="actions" hidden>
+                                    <span id="app-selection-count" class="muted" role="status"></span>
+                                    <details class="app-action-menu" name="application-actions">
+                                        <summary data-i18n>Batch actions</summary>
+                                        <div class="app-menu-items">
+                                            <button id="batch-start" type="button"><span data-i18n>Batch start</span></button>
+                                            <button id="batch-stop" type="button"><span data-i18n>Batch stop</span></button>
+                                            <button id="batch-restart" type="button"><span data-i18n>Batch restart</span></button>
+                                            <button id="batch-remove" type="button" class="danger"><span data-i18n>Batch remove</span></button>
+                                        </div>
+                                    </details>
+                                    <button id="clear-app-selection" type="button"><span data-i18n>Clear selection</span></button>
                                 </div>
                             </div>
                             <div id="app-batch-results" class="app-batch-results" role="status" hidden></div>

@@ -97,6 +97,8 @@ const gopmLocale = (() => {
         'No applications are registered.': '尚未注册应用。',
         'Clear selection': '清空选择',
         'Batch actions': '批量操作',
+        'More actions': '更多',
+        'More actions for {0}': '{0} 的更多操作',
         'Batch start': '批量启动',
         'Batch stop': '批量停止',
         'Batch restart': '批量重启',

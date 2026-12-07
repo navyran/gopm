@@ -975,6 +975,7 @@ function selectedAppList() {
 function updateAppSelection() {
     const selected = selectedAppList();
     byId('app-batch-tools').hidden = !appList.length;
+    byId('app-selection-tools').hidden = !selected.length;
     byId('app-selection-count').textContent = t('{0} selected', selected.length);
     byId('clear-app-selection').disabled = appActionPending || !selected.length;
     const all = byId('select-all-apps');
@@ -1028,18 +1029,46 @@ function renderApps() {
         name.append(element('span', app.name || app.id, 'app-name'));
         if (app.id !== app.name && app.name) name.append(element('code', app.id, 'muted'));
         if (app.savedVersion !== app.appliedVersion) name.append(element('span', t('Unapplied configuration'), 'muted'));
-        const operations = lifecycleActions.filter(action => supportsAction(app, action))
-            .map(action => button(displayEnum(action), () => runAppAction(action, [app])));
-        const actions = [...operations, button(t('Configure'), trigger => openApp(app.id, 'config', true, trigger))];
-        if (app.capabilities?.historicalLogs) actions.push(button(t('Logs'), trigger => openApp(app.id, 'logs', true, trigger)));
-        if (app.capabilities?.jobs?.length) actions.push(button(t('Jobs'), trigger => openApp(app.id, 'jobs', true, trigger)));
+        const menu = element('details', null, 'app-action-menu');
+        menu.setAttribute('name', 'application-actions');
+        const summary = element('summary', t('More actions'));
+        summary.setAttribute('aria-label', t('More actions for {0}', appLabel(app)));
+        const primary = {running: 'stop', stopped: 'start'}[app.status];
+        const visible = [];
+        const operations = [];
+        const actions = [];
+        for (const action of lifecycleActions.filter(action => supportsAction(app, action))) {
+            const control = button(displayEnum(action), () => runAppAction(action, [app]));
+            operations.push(control);
+            (action === primary ? visible : actions).push(control);
+        }
+        actions.push(button(t('Configure'), () => openApp(app.id, 'config', true, summary)));
+        if (app.capabilities?.historicalLogs) actions.push(button(t('Logs'), () => openApp(app.id, 'logs', true, summary)));
+        if (app.capabilities?.jobs?.length) actions.push(button(t('Jobs'), () => openApp(app.id, 'jobs', true, summary)));
         const remove = button(t('Remove application'), () => runAppAction('remove', [app]), 'danger');
-        actions.push(remove);
+        const items = element('div', null, 'app-menu-items');
+        items.append(...actions, remove);
+        menu.append(summary, items);
+        visible.push(menu);
         appRows.set(app.id, {selection, mutations: [...operations, remove]});
-        return [selection, name, badge(app.status), t(`Desired ${capitalized(app.desiredState).toLowerCase()}`), actionBar(...actions)];
+        return [selection, name, badge(app.status), t(`Desired ${capitalized(app.desiredState).toLowerCase()}`), actionBar(...visible)];
     }), 'table-wrap app-table'));
     updateAppSelection();
 }
+
+document.addEventListener('click', event => {
+    for (const menu of document.querySelectorAll('.app-action-menu[open]')) {
+        if (!menu.contains(event.target) || event.target.closest('button')) menu.open = false;
+    }
+}, true);
+document.addEventListener('keydown', event => {
+    if (event.key !== 'Escape') return;
+    const menu = document.querySelector('.app-action-menu[open]');
+    if (menu) {
+        menu.open = false;
+        menu.firstElementChild.focus();
+    }
+});
 
 byId('select-all-apps').addEventListener('change', event => {
     if (appActionPending) return;
