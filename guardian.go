@@ -16,18 +16,20 @@ func runGuardianWithRecovery(configPath string, resume bool) error {
 	}
 	return guardian.Run(context.Background(), configPath, guardian.DefaultPolicy())
 }
-func workerRequestRestart() error { return workerRequestRestartOperation("") }
+func workerPrepareRestart() error {
+	return guardian.Request("/prepare-restart", guardian.Ownership{}, "")
+}
 func workerRequestRestartOperation(operationID string) error {
 	return guardian.Request("/restart", guardian.Ownership{}, operationID)
 }
 func workerRequestShutdown() error      { return guardian.Request("/shutdown", guardian.Ownership{}, "") }
+func workerReportServing() error        { return guardian.Request("/serving", guardian.Ownership{}, "") }
 func workerGuardianGeneration() uint64  { return guardian.Generation() }
 func workerGuardianOperationID() string { return guardian.OperationID() }
 func workerRecoveryID() string          { return guardian.RecoveryID() }
 
-// workerStartGuardian must be called before any AutoStart or webhook execution.
-// A controlProbe must use the Supervisor's actual control lock/lifecycle path.
-func workerStartGuardian(controlProbe func(context.Context) error) (func(), error) {
+// Install the ownership gates before serving requests or starting programs.
+func workerInstallGuardianHooks() {
 	if guardianEnabled() {
 		managedcmd.SetOwnershipHooks(managedcmd.OwnershipHooks{
 			BeforeStart: func() error { return guardian.Request("/start", guardian.Ownership{}, "") },
@@ -39,5 +41,9 @@ func workerStartGuardian(controlProbe func(context.Context) error) (func(), erro
 			},
 		})
 	}
+}
+
+// The probe uses the Supervisor's actual control lock and lifecycle path.
+func workerStartGuardian(controlProbe func(context.Context) error) (func(), error) {
 	return guardian.StartWorker(controlProbe)
 }

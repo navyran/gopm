@@ -115,6 +115,21 @@ func emptyOwner(o Ownership) (bool, error) {
 	}
 	return false, e
 }
+func historicalOwnersGone(generation UnverifiedGeneration) bool {
+	if generation.RecordedAt == nil {
+		return false
+	}
+	for _, owner := range generation.Owners {
+		if owner.GroupID <= 1 || owner.GroupID != owner.PID {
+			return false
+		}
+		if empty, err := emptyOwner(owner); err != nil || !empty {
+			return false
+		}
+	}
+	return true
+}
+
 func closeOwner(o Ownership) {
 	if o.gate != nil {
 		o.gate.Close()

@@ -38,16 +38,30 @@ func init() {
 
 func TestProductStartupKeepsManagementAvailable(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		ledger    string
-		snapshot  string
-		resume    bool
-		wantLog   string
-		wantChild bool
+		name        string
+		ledger      string
+		snapshot    string
+		resume      bool
+		wantLog     string
+		wantChild   bool
+		oldLedger   bool
+		ownedLedger bool
+		budgetSpent bool
+		startupFile string
+		startupDir  string
 	}{
-		{name: "dirty guardian", ledger: `{"dirty":true,"generation":5,"owners":[{"PID":987654,"JobHandle":284}]}`, snapshot: `{"version":1,"desired":{"healthy":true}}`, wantLog: "unclean previous exit"},
+		{name: "dirty guardian", ledger: `{"dirty":true,"generation":5,"owners":[{"PID":987654,"JobHandle":284}]}`, snapshot: `{"version":1,"desired":{"healthy":true}}`, ownedLedger: true, wantLog: "historical process ownership remains uncertain"},
+		{name: "dirty guardian after reboot", ledger: `{"dirty":true,"generation":5,"owners":[{"PID":987654,"GroupID":987654,"JobHandle":284}]}`, snapshot: `{"version":1,"desired":{"healthy":true}}`, ownedLedger: true, oldLedger: true, wantLog: "historical process containers are gone", wantChild: true},
+		{name: "damaged guardian ledger", ledger: `{"dirty":`, wantLog: "could not read guardian ledger"},
+		{name: "unwritable guardian ledger", startupDir: "config.yml.guardian.json.tmp", wantLog: "could not persist startup ledger"},
+		{name: "exhausted guardian budget", budgetSpent: true, wantLog: "restart budget exhausted", wantChild: true},
 		{name: "stale runtime snapshot", snapshot: `{"version":1,"configHash":"stale","desired":{"healthy":true}}`, resume: true, wantLog: "runtime intent does not match current program configuration"},
+		{name: "unwritable runtime snapshot", startupDir: "runtime.json", wantLog: "could not save initial runtime intent", wantChild: true},
 		{name: "failed child", wantLog: `program "broken" could not start`, wantChild: true},
+		{name: "invalid program", wantLog: "invalid programs were skipped", wantChild: true},
+		{name: "damaged configuration history", startupFile: "app-config-history.yml", wantLog: "application configuration history is unavailable", wantChild: true},
+		{name: "damaged execution store", startupFile: "app-executions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json", wantLog: "application execution history is unavailable", wantChild: true},
+		{name: "damaged node store", startupFile: "nodes.json", wantLog: "distributed node store is unavailable", wantChild: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -73,25 +87,57 @@ func TestProductStartupKeepsManagementAvailable(t *testing.T) {
 				t.Fatal(err)
 			}
 			healthy := Program{Name: "healthy", Command: "echo running > startup.marker", Dir: root, StartAuto: true, StopTimeout: 1}
-			if tc.ledger != "" {
+			if tc.ownedLedger || tc.startupDir == "runtime.json" || tc.budgetSpent {
 				if runtime.GOOS == "windows" {
 					healthy.Command += " && ping.exe -t 127.0.0.1 >nul"
 				} else {
 					healthy.Command += " && exec sleep 60"
 				}
+			}
+			if tc.ownedLedger {
 				healthy.Jobs = []JobSpec{{ID: "check", Enabled: true, Executable: exe, Args: []string{"--gopm-test-recovery-job"}}}
 			}
-			if err := (&Supervisor{ConfigDir: root}).savePrograms([]Program{
-				{Name: "broken", Command: "echo unexpected", Dir: filepath.Join(root, "missing"), StartAuto: true},
-				healthy,
-			}); err != nil {
+			broken := Program{Name: "broken", Command: "echo unexpected", Dir: filepath.Join(root, "missing"), StartAuto: true}
+			if tc.name == "invalid program" {
+				broken.Command = ""
+			}
+			if err := (&Supervisor{ConfigDir: root}).savePrograms([]Program{broken, healthy}); err != nil {
 				t.Fatal(err)
 			}
-			for path, value := range map[string]string{ledger: tc.ledger, snapshot: tc.snapshot} {
+			if tc.startupFile != "" {
+				path := filepath.Join(root, tc.startupFile)
+				if err := atomicSave(path, []byte("[\n")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.startupDir != "" {
+				if err := os.Mkdir(filepath.Join(root, tc.startupDir), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ledgerContents := tc.ledger
+			if tc.budgetSpent {
+				var state guardian.State
+				for range guardian.DefaultPolicy().MaxRestarts {
+					state.Restarts = append(state.Restarts, time.Now())
+				}
+				data, err := json.Marshal(state)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ledgerContents = string(data)
+			}
+			for path, value := range map[string]string{ledger: ledgerContents, snapshot: tc.snapshot} {
 				if value != "" {
 					if err := os.WriteFile(path, []byte(value), 0600); err != nil {
 						t.Fatal(err)
 					}
+				}
+			}
+			if tc.oldLedger {
+				beforeBoot := time.Unix(1_000_000_000, 0)
+				if err := os.Chtimes(ledger, beforeBoot, beforeBoot); err != nil {
+					t.Fatal(err)
 				}
 			}
 			logfile, err := os.Create(filepath.Join(root, "startup.log"))
@@ -151,14 +197,33 @@ func TestProductStartupKeepsManagementAvailable(t *testing.T) {
 				status, _ := call("GET", "/manage", "")
 				log, _ := os.ReadFile(logfile.Name())
 				_, childErr := os.Stat(marker)
-				return status == http.StatusOK && bytes.Contains(log, []byte(tc.wantLog)) && (!tc.wantChild || childErr == nil)
+				listenAt := bytes.Index(log, []byte("server listen on"))
+				warningAt := bytes.Index(log, []byte(tc.wantLog))
+				return status == http.StatusOK && listenAt >= 0 && warningAt > listenAt && (!tc.wantChild || childErr == nil)
 			})
+			if status, _ := call("GET", "/api/v1/apps", ""); status != http.StatusOK {
+				t.Fatalf("application list unavailable: HTTP %d", status)
+			}
+			if tc.startupFile != "" {
+				if data, err := os.ReadFile(filepath.Join(root, tc.startupFile)); err != nil || string(data) != "[\n" {
+					t.Errorf("damaged startup file changed: %v", err)
+				}
+			}
+			if tc.name == "damaged guardian ledger" {
+				copies, err := filepath.Glob(ledger + ".unreadable-*")
+				if err != nil || len(copies) != 1 {
+					t.Fatalf("original ledger was not preserved: %v, %v", copies, err)
+				}
+				if data, err := os.ReadFile(copies[0]); err != nil || string(data) != tc.ledger {
+					t.Errorf("preserved ledger differs from original: %v", err)
+				}
+			}
 			if !tc.wantChild {
 				if _, err := os.Stat(marker); !os.IsNotExist(err) {
 					t.Fatalf("an unsafe startup launched a program: %v", err)
 				}
 			}
-			if tc.ledger != "" {
+			if tc.ownedLedger {
 				if status, body := call("POST", "/api/programs/healthy/start", ""); status != http.StatusOK || !strings.Contains(body, `"status":0`) {
 					t.Fatalf("manual start failed: HTTP %d %s", status, body)
 				}
@@ -186,6 +251,77 @@ func TestProductStartupKeepsManagementAvailable(t *testing.T) {
 					t.Fatalf("manual stop failed: HTTP %d %s", status, body)
 				}
 			}
+			if tc.startupDir == "config.yml.guardian.json.tmp" {
+				if status, body := call("POST", "/api/restart", ""); status != http.StatusServiceUnavailable {
+					t.Fatalf("restart should reject unwritable guardian state: HTTP %d %s", status, body)
+				}
+				if status, body := call("GET", "/api/diagnostics", ""); status != http.StatusOK || !strings.Contains(body, `"draining":false`) {
+					t.Fatalf("restart rejection left management draining: HTTP %d %s", status, body)
+				}
+			}
+			if tc.budgetSpent {
+				status, body := call("POST", "/api/restart", "")
+				var accepted RestartOperation
+				if status != http.StatusAccepted || json.Unmarshal([]byte(body), &accepted) != nil || accepted.ID == "" {
+					t.Fatalf("manual restart failed with the automatic budget spent: HTTP %d %s", status, body)
+				}
+				waitFor("replacement management listener", func() bool {
+					status, body := call("GET", "/api/restart", "")
+					var current RestartOperation
+					return status == http.StatusOK && json.Unmarshal([]byte(body), &current) == nil &&
+						current.ID == accepted.ID && current.Phase == "ready" && current.Generation > accepted.Generation
+				})
+			}
+			if tc.startupDir == "runtime.json" {
+				status, body := call("POST", "/api/v1/apps/healthy/actions/stop", `{}`)
+				var op appExecution
+				if status != http.StatusAccepted || json.Unmarshal([]byte(body), &op) != nil || op.ID == "" {
+					t.Fatalf("stop did not start: HTTP %d %s", status, body)
+				}
+				opPath := "/api/v1/operations/" + op.ID
+				waitFor("stop with unwritable snapshot", func() bool {
+					status, body := call("GET", opPath, "")
+					var result appExecution
+					if status != http.StatusOK || json.Unmarshal([]byte(body), &result) != nil || result.FinishedAt == nil {
+						return false
+					}
+					if result.Status != "succeeded" || result.PersistenceError == "" {
+						t.Fatalf("stop must succeed and report the persistence issue: %s", body)
+					}
+					return true
+				})
+				waitFor("program stopped", func() bool {
+					status, body := call("GET", "/api/v1/apps/healthy", "")
+					var app appStatus
+					return status == http.StatusOK && json.Unmarshal([]byte(body), &app) == nil && app.DesiredState == "stopped" && app.Status == "stopped"
+				})
+				if status, body := call("POST", "/api/programs/healthy/start", ""); status != http.StatusOK || !strings.Contains(body, `"warning"`) {
+					t.Fatalf("legacy start must warn and continue: HTTP %d %s", status, body)
+				}
+				waitFor("program running again", func() bool {
+					status, body := call("GET", "/api/v1/apps/healthy", "")
+					var app appStatus
+					return status == http.StatusOK && json.Unmarshal([]byte(body), &app) == nil && app.Status == "running"
+				})
+				if status, body := call("POST", "/api/programs/healthy/stop", ""); status != http.StatusOK || !strings.Contains(body, `"status":0`) || !strings.Contains(body, `"warning"`) {
+					t.Fatalf("legacy stop must warn and continue: HTTP %d %s", status, body)
+				}
+			}
+			if tc.name == "invalid program" {
+				const historyPath = "/api/v1/apps/healthy/config/history"
+				if status, body := call("GET", historyPath, ""); status != http.StatusServiceUnavailable {
+					t.Fatalf("history should report degradation: HTTP %d %s", status, body)
+				}
+				if err := (&Supervisor{ConfigDir: root}).savePrograms([]Program{healthy}); err != nil {
+					t.Fatal(err)
+				}
+				if status, body := call("POST", "/api/reload", ""); status != http.StatusOK || !strings.Contains(body, `"status":0`) {
+					t.Fatalf("reload failed: HTTP %d %s", status, body)
+				}
+				if status, body := call("GET", historyPath, ""); status != http.StatusOK {
+					t.Fatalf("reload did not restore configuration history: HTTP %d %s", status, body)
+				}
+			}
 			if status, body := call("POST", "/api/shutdown", ""); status != http.StatusOK || !strings.Contains(body, `"status":0`) {
 				t.Fatalf("shutdown failed: HTTP %d %s", status, body)
 			}
@@ -202,7 +338,7 @@ func TestProductStartupKeepsManagementAvailable(t *testing.T) {
 					t.Errorf("original runtime snapshot changed: %v", err)
 				}
 			}
-			if tc.ledger != "" {
+			if tc.ownedLedger {
 				data, err := os.ReadFile(ledger)
 				if err != nil {
 					t.Fatal(err)
@@ -279,11 +415,7 @@ func TestProductGuardianOccupiedPort(t *testing.T) {
 	if ledger.Generation != 2 || ledger.Dirty || len(ledger.Owners) != 0 || len(ledger.Restarts) != 1 {
 		t.Fatalf("occupied startup did not finish with one clean retry: %+v", ledger)
 	}
-	err = guardian.Run(blocked, config, policy)
 	stopBlocked()
-	if err == nil || err.Error() != "guardian: persistent restart budget exhausted" {
-		t.Fatalf("relaunch returned %v while the previous restart was still in budget", err)
-	}
 	for _, name := range []string{"startup.marker", "runtime.json"} {
 		if _, err := os.Stat(filepath.Join(root, name)); !os.IsNotExist(err) {
 			t.Fatalf("occupied port reached program autostart (%s: %v)", name, err)
@@ -292,14 +424,7 @@ func TestProductGuardianOccupiedPort(t *testing.T) {
 	if !hasStatus("/", http.StatusNoContent) {
 		t.Fatal("the listener that owns the port stopped responding")
 	}
-	// Allow the persisted budget to expire naturally before starting again.
-	waitForBudget := time.NewTimer(time.Until(ledger.Restarts[0].Add(policy.Window)) + 10*time.Millisecond)
-	defer waitForBudget.Stop()
-	select {
-	case <-waitForBudget.C:
-	case <-t.Context().Done():
-		t.Fatal(t.Context().Err())
-	}
+	// The earlier retry remains in budget when the port becomes available.
 	occupied.Close()
 
 	recovered, stopRecovered := context.WithTimeout(t.Context(), 15*time.Second)

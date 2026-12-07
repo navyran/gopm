@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io/ioutil"
@@ -62,16 +63,13 @@ func actionStartServer(c *cli.Context) error {
 }
 
 func serveGopm() error {
-	recoveryID := workerRecoveryID()
-	if recoveryID != "" {
-		log.Print("gopm: unclean previous exit; review historical ownership records; manual program and job operations are available")
-	}
 	suv, router, err := newSupervisorHandler()
 	if err != nil {
 		log.Print("gopm: could not load the program configuration")
 		return err
 	}
-	suv.recoveryID = recoveryID
+	suv.recoveryID = workerRecoveryID()
+	suv.ownershipReviewPending = os.Getenv("GOPM_GUARDIAN_DEFER_AUTOSTART") == "true"
 	hdlr, err := configureControlServer(suv, router)
 	if err != nil {
 		log.Print("gopm: could not initialize the control server")
@@ -87,36 +85,88 @@ func serveGopm() error {
 			_ = listener.Close()
 		}
 	}()
-	stopGuardian, err := workerStartGuardian(suv.controlProbe)
-	if err != nil {
-		log.Print("gopm: could not register the worker control probe")
-		return err
-	}
-	defer stopGuardian()
+	workerInstallGuardianHooks()
 	suv.catchExitSignal()
-	if startupErr := suv.AutoStartPrograms(); startupErr != nil {
-		log.Printf("gopm: automatic program startup skipped: %s", startupErr)
-		if pending, ok := listener.(*pendingConfigListener); ok && pending.next.Server.Addr != pending.previousAddress {
+	// Only an armed listener handoff needs to decide whether to retain the
+	// previous address before serving. Ordinary startup can serve immediately.
+	pending, handoff := listener.(*pendingConfigListener)
+	var startupErr error
+	if handoff {
+		startupErr = suv.AutoStartPrograms()
+		if startupErr == nil {
+			listener, err = finalizeConfigListener(listener)
+		} else if pending.next.Server.Addr != pending.previousAddress {
 			_ = listener.Close()
 			listener, err = net.Listen("tcp", pending.previousAddress)
 		}
-	} else {
-		listener, err = finalizeConfigListener(listener)
-	}
-	if err != nil {
-		if cleanupErr := suv.Close(); cleanupErr != nil {
-			return cleanupErr
+		if err != nil {
+			if cleanupErr := suv.Close(); cleanupErr != nil {
+				return cleanupErr
+			}
+			return err
 		}
-		return err
 	}
 	addr := listener.Addr().String()
 	log.Printf("server listen on %v", addr)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go monitorWorkerStartup(ctx, suv)
+	if handoff {
+		if startupErr != nil {
+			log.Printf("gopm: automatic program startup skipped: %s", startupErr)
+		}
+	} else {
+		// Serialize initial intent with changes from API clients and shutdown.
+		suv.opMu.Lock()
+		go func() {
+			defer suv.opMu.Unlock()
+			if err := suv.autoStartProgramsLocked(); err != nil {
+				log.Printf("gopm: automatic program startup: %s", err)
+			}
+		}()
+	}
 	server := &http.Server{Addr: addr, Handler: hdlr, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second}
 	err = server.Serve(listener)
+	cancel()
 	if cleanupErr := suv.Close(); cleanupErr != nil {
 		return cleanupErr
 	}
 	return err
+}
+
+func monitorWorkerStartup(ctx context.Context, suv *Supervisor) {
+	for _, warning := range suv.startupWarnings {
+		log.Printf("gopm: %s", warning)
+	}
+	if suv.recoveryID != "" {
+		if suv.ownershipReviewPending {
+			log.Print("gopm: unclean previous exit; historical process ownership remains uncertain; manual program and job operations are available")
+		} else {
+			log.Print("gopm: unclean previous exit; historical process containers are gone")
+		}
+	}
+	for _, warning := range strings.Split(os.Getenv("GOPM_GUARDIAN_STARTUP_WARNINGS"), "\n") {
+		if warning != "" {
+			log.Printf("gopm: %s", warning)
+		}
+	}
+	stop, err := workerStartGuardian(suv.controlProbe)
+	if err != nil {
+		log.Printf("gopm: could not register the worker control probe; retrying: %v", err)
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
+		for err != nil {
+			_ = workerReportServing()
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				stop, err = workerStartGuardian(suv.controlProbe)
+			}
+		}
+	}
+	defer stop()
+	<-ctx.Done()
 }
 
 func startServerInBackground(resume bool) error {
@@ -125,35 +175,33 @@ func startServerInBackground(resume bool) error {
 		return nil
 	}
 	logPath := filepath.Join(defaultGopmDir, "gopm.log")
-	logFd, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-	if err != nil {
-		log.Fatalf("create file %s failed: %v", logPath, err)
+	logFd, logErr := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if logErr == nil {
+		defer logFd.Close()
 	}
-	defer logFd.Close()
 	cmd := exec.Command(os.Args[0], "--conf", activeConfigPath, "start-server", "-f")
 	if resume {
 		cmd.Args = append(cmd.Args, "--resume")
 	}
-	cmd.Stdout = logFd
-	cmd.Stderr = logFd
-	err = cmd.Start()
-	if err != nil {
-		log.Fatal(err)
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	if logErr == nil {
+		cmd.Stdout, cmd.Stderr = logFd, logFd
 	}
-	if err := atomicSave(filepath.Join(defaultGopmDir, "gopm.pid"), []byte(strconv.Itoa(cmd.Process.Pid))); err != nil {
-		cmd.Process.Kill()
-		cmd.Wait()
+	if err := cmd.Start(); err != nil {
 		return err
 	}
+	pidErr := atomicSave(filepath.Join(defaultGopmDir, "gopm.pid"), []byte(strconv.Itoa(cmd.Process.Pid)))
 	select {
-	case err = <-GoFunc(cmd.Wait):
-		log.Fatalf("server started failed, %v", err)
+	case err := <-GoFunc(cmd.Wait):
+		return fmt.Errorf("server started failed: %w", err)
 	case <-time.After(200 * time.Millisecond):
-		showAddr := cfg.Server.Addr
-		if strings.HasPrefix(showAddr, ":") {
-			showAddr = "0.0.0.0" + showAddr
+		fmt.Printf("GoPM background process started (PID %d)\n", cmd.Process.Pid)
+		if logErr != nil {
+			log.Print("gopm: background log is unavailable; using the inherited output streams")
 		}
-		fmt.Printf("server started, listening on %s\n", showAddr)
+		if pidErr != nil {
+			log.Print("gopm: could not write the background PID file")
+		}
 	}
 	return nil
 }

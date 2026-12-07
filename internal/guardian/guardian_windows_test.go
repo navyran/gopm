@@ -36,6 +36,21 @@ func registerQueryOnlyFixture(owner Ownership) error {
 	return Request("/register", owner, "")
 }
 
+func TestWindowsHistoricalOwnersBeforeBoot(t *testing.T) {
+	boot, ok := systemBootTime()
+	if !ok || boot.After(time.Now()) {
+		t.Fatalf("could not determine the Windows boot time: %v", boot)
+	}
+	beforeBoot := boot.Add(-time.Second)
+	afterBoot := boot.Add(time.Second)
+	if !historicalOwnersGone(UnverifiedGeneration{RecordedAt: &beforeBoot}) {
+		t.Fatal("a ledger written immediately before reboot still blocks autostart")
+	}
+	if historicalOwnersGone(UnverifiedGeneration{RecordedAt: &afterBoot}) || historicalOwnersGone(UnverifiedGeneration{}) {
+		t.Fatal("a current or unknown boot was accepted as evidence that old Jobs are gone")
+	}
+}
+
 func TestWindowsCleanupFailureBlocksReplacement(t *testing.T) {
 	if root := os.Getenv("GOPM_TEST_CLEANUP_ROOT"); root != "" {
 		t.Setenv("GOPM_TEST_MODE", "cleanup-failure")

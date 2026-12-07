@@ -41,9 +41,12 @@ func init() {
 }
 
 type Supervisor struct {
-	ConfigDir  string
-	configAPI  *configAPI
-	recoveryID string
+	ConfigDir              string
+	configAPI              *configAPI
+	recoveryID             string
+	startupWarnings        []string
+	programLoadErr         error // protected by opMu; prevents writes to a partially loaded file
+	ownershipReviewPending bool
 
 	names           []string // order of programs
 	pgMap           map[string]Program
@@ -100,7 +103,7 @@ func (s *Supervisor) newProcess(pg Program) *Process {
 				if !s.isDraining() {
 					if current, ok := s.getProcess(p.Name); ok && current == p {
 						if err := s.snapshotIntent(); err != nil {
-							s.failCleanup(err)
+							log.Warn("could not save runtime intent after a program failure")
 						}
 					}
 				}
@@ -165,9 +168,9 @@ func (s *Supervisor) saveLegacyProgramLocked(pg Program) error {
 func (s *Supervisor) persistLegacyIntentLocked() error {
 	err := s.snapshotIntent()
 	if err != nil {
-		s.failCleanup(err)
+		log.Printf("gopm: could not save runtime intent after configuration change: %v", err)
 	}
-	if s.configAPI != nil {
+	if s.configAPI != nil && s.configAPI.historyErr == nil {
 		err = errors.Join(err, s.configAPI.reconcileEffective())
 	}
 	return err
@@ -175,6 +178,9 @@ func (s *Supervisor) persistLegacyIntentLocked() error {
 
 // replaceProgram 在 opMu 下调用；落盘成功才对外发布新配置。
 func (s *Supervisor) replaceProgram(pg Program, persist bool) error {
+	if persist && s.programLoadErr != nil {
+		return s.programLoadErr
+	}
 	if s.programHookBusy(pg.Name) {
 		return errors.New("webhook already running")
 	}
@@ -265,6 +271,11 @@ func (s *Supervisor) reloadDB() error {
 	if err := s.loadDBLocked(); err != nil {
 		return err
 	}
+	if s.configAPI != nil && s.configAPI.historyErr != nil {
+		if err := s.configAPI.loadHistory(false); err != nil {
+			log.Print("gopm: application configuration history is still unavailable after reload")
+		}
+	}
 	return s.persistLegacyIntentLocked()
 }
 
@@ -281,6 +292,36 @@ func (s *Supervisor) loadDBLocked() error {
 			return err
 		}
 	}
+	if err := s.applyProgramsLocked(pgs); err != nil {
+		return err
+	}
+	s.programLoadErr = nil
+	return nil
+}
+
+// Startup can use valid programs even if the file needs repair. Keep the
+// original file intact until a successful reload validates all entries.
+func (s *Supervisor) loadStartupPrograms() error {
+	pgs, err := s.readConfigFromDB()
+	if err != nil {
+		s.programLoadErr = errors.New("could not load programs.yml; check the file and reload")
+		return s.programLoadErr
+	}
+	valid := make([]Program, 0, len(pgs))
+	for _, pg := range pgs {
+		if err := pg.Check(); err != nil {
+			s.programLoadErr = errors.New("invalid programs were skipped; check programs.yml and reload")
+			continue
+		}
+		valid = append(valid, pg)
+	}
+	if err := s.applyProgramsLocked(valid); err != nil {
+		s.programLoadErr = errors.New("could not initialize all programs; check programs.yml and reload")
+	}
+	return s.programLoadErr
+}
+
+func (s *Supervisor) applyProgramsLocked(pgs []Program) error {
 	visited := map[string]bool{}
 	names := make([]string, 0, len(pgs))
 	for _, pg := range pgs {
@@ -303,6 +344,9 @@ func (s *Supervisor) loadDBLocked() error {
 	return nil
 }
 func (s *Supervisor) savePrograms(pgs []Program) error {
+	if s.programLoadErr != nil {
+		return s.programLoadErr
+	}
 	data, err := yaml.Marshal(pgs)
 	if err != nil {
 		return err
@@ -322,6 +366,9 @@ func (s *Supervisor) removeProgram(name string) error {
 	return s.persistLegacyIntentLocked()
 }
 func (s *Supervisor) deleteProgram(name string, persist bool) error {
+	if persist && s.programLoadErr != nil {
+		return s.programLoadErr
+	}
 	if s.programHookBusy(name) {
 		return errors.New("webhook already running")
 	}
@@ -626,15 +673,13 @@ func (s *Supervisor) hStartProgram(w http.ResponseWriter, r *http.Request) {
 			"error":  fmt.Sprintf("Process %s not exists", strconv.Quote(name)),
 		})
 	} else {
-		if err := s.saveIntentOverrides(map[string]bool{name: true}); err != nil {
-			http.Error(w, err.Error(), 500)
-			return
-		}
+		warning := s.saveActionIntent(name, true)
 		proc.Operate(StartEvent)
-		data, _ = json.Marshal(map[string]interface{}{
-			"status": 0,
-			"name":   name,
-		})
+		result := map[string]interface{}{"status": 0, "name": name}
+		if warning != "" {
+			result["warning"] = warning
+		}
+		data, _ = json.Marshal(result)
 	}
 	w.Write(data)
 }
@@ -659,18 +704,16 @@ func (s *Supervisor) hStopProgram(w http.ResponseWriter, r *http.Request) {
 			s.hookDesired[name] = false
 		}
 		s.mu.Unlock()
-		if err := s.saveIntentOverrides(map[string]bool{name: false}); err != nil {
-			http.Error(w, err.Error(), 500)
-			return
-		}
+		warning := s.saveActionIntent(name, false)
 		if err := s.stopAndWait(name); err != nil {
 			s.renderJSON(w, JSONResponse{Status: 1, Value: err.Error()})
 			return
 		}
-		data, _ = json.Marshal(map[string]interface{}{
-			"status": 0,
-			"name":   name,
-		})
+		result := map[string]interface{}{"status": 0, "name": name}
+		if warning != "" {
+			result["warning"] = warning
+		}
+		data, _ = json.Marshal(result)
 	}
 	w.Write(data)
 }
@@ -969,6 +1012,12 @@ func (s *Supervisor) catchExitSignal() {
 }
 
 func (s *Supervisor) AutoStartPrograms() error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	return s.autoStartProgramsLocked()
+}
+
+func (s *Supervisor) autoStartProgramsLocked() error {
 	if restored, err := s.restoreIntent(); err != nil {
 		return err
 	} else if restored {
@@ -977,15 +1026,15 @@ func (s *Supervisor) AutoStartPrograms() error {
 	programs := s.procs()
 	intent := make(map[string]bool, len(programs))
 	for _, proc := range programs {
-		intent[proc.Name] = s.recoveryID == "" && proc.StartAuto
-	}
-	if err := s.saveIntentOverrides(intent); err != nil {
-		return errors.New("could not save initial runtime intent")
+		intent[proc.Name] = !s.ownershipReviewPending && proc.StartAuto
 	}
 	for _, proc := range programs {
 		if intent[proc.Name] {
 			proc.Operate(StartEvent)
 		}
+	}
+	if err := s.saveIntentOverrides(intent); err != nil {
+		return errors.New("could not save initial runtime intent; configured programs were still scheduled")
 	}
 	return nil
 }
@@ -1001,8 +1050,8 @@ func newSupervisorHandler() (suv *Supervisor, hdlr http.Handler, err error) {
 		procMap:   make(map[string]*Process, 0),
 		eventB:    NewWriteBroadcaster(4 * 1024),
 	}
-	if err = suv.loadDB(); err != nil {
-		return
+	if loadErr := suv.loadStartupPrograms(); loadErr != nil {
+		suv.startupWarnings = append(suv.startupWarnings, loadErr.Error())
 	}
 	suv.hookCtx, suv.hookCancel = context.WithCancel(context.Background())
 

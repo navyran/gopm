@@ -71,13 +71,13 @@ func configureControlServer(suv *Supervisor, handler http.Handler) (http.Handler
 		}
 	}
 	if err := registerConfigAPI(router, suv); err != nil {
-		return nil, err
+		suv.startupWarnings = append(suv.startupWarnings, "application configuration history is unavailable")
 	}
 	if err := registerAppAPI(router, suv); err != nil {
-		return nil, err
+		suv.startupWarnings = append(suv.startupWarnings, "application execution history is unavailable; legacy program controls are available")
 	}
 	if err := registerNodeAPI(router, suv); err != nil {
-		return nil, err
+		suv.startupWarnings = append(suv.startupWarnings, "distributed node store is unavailable")
 	}
 	updates := &updateChecker{query: func(ctx context.Context) ([]githubRelease, error) {
 		return queryUpdateReleases(ctx, newUpdateClient())

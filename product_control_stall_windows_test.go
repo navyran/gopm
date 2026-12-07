@@ -38,6 +38,7 @@ func serveControlStallWorker(root string) error {
 	if err != nil {
 		return err
 	}
+	workerInstallGuardianHooks()
 	stopProbe, err := workerStartGuardian(suv.controlProbe)
 	if err != nil {
 		return err

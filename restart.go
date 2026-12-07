@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/navyran/gopm/internal/log"
 	"gopkg.in/yaml.v2"
 )
 
@@ -117,7 +118,7 @@ func (s *Supervisor) persistOperation() error {
 	return atomicSave(path, data)
 }
 func (s *Supervisor) snapshotIntent() error { return s.saveIntentOverrides(nil) }
-func (s *Supervisor) saveIntentOverrides(overrides map[string]bool) error {
+func (s *Supervisor) desiredIntent() map[string]bool {
 	desired := make(map[string]bool)
 	for _, p := range s.procs() {
 		desired[p.Name] = p.Desired() && p.State() != Fatal
@@ -127,6 +128,11 @@ func (s *Supervisor) saveIntentOverrides(overrides map[string]bool) error {
 		desired[name] = value
 	}
 	s.mu.RUnlock()
+	return desired
+}
+
+func (s *Supervisor) saveIntentOverrides(overrides map[string]bool) error {
+	desired := s.desiredIntent()
 	for name, value := range overrides {
 		desired[name] = value
 	}
@@ -139,6 +145,15 @@ func (s *Supervisor) saveIntentOverrides(overrides map[string]bool) error {
 	}
 	return atomicSave(s.runtimeSnapshotPath(), data)
 }
+
+func (s *Supervisor) saveActionIntent(name string, running bool) string {
+	if err := s.saveIntentOverrides(map[string]bool{name: running}); err != nil {
+		log.Printf("gopm: runtime intent for %q could not be saved: %v", name, err)
+		return "runtime intent could not be saved"
+	}
+	return ""
+}
+
 func (s *Supervisor) restoreIntent() (bool, error) {
 	if os.Getenv("GOPM_RECOVERY") != "1" {
 		return false, nil
@@ -169,16 +184,13 @@ func (s *Supervisor) restoreIntent() (bool, error) {
 		intent[p.Name] = state.Desired[p.Name]
 	}
 	s.mu.Lock()
-	prior := s.restart
 	s.restart = state.Operation
 	s.restart.Generation++
 	s.restart.Phase = "ready"
+	s.restart.Error = ""
 	s.mu.Unlock()
 	if err := s.saveIntentOverrides(intent); err != nil {
-		s.mu.Lock()
-		s.restart = prior
-		s.mu.Unlock()
-		return false, errors.New("could not save restored runtime intent")
+		log.Printf("gopm: could not save restored runtime intent: %v", err)
 	}
 	for _, p := range programs {
 		if intent[p.Name] {
@@ -276,61 +288,90 @@ func (s *Supervisor) restartLocked(w http.ResponseWriter, listener *Configuratio
 		configError(w, http.StatusServiceUnavailable, "server is draining")
 		return
 	}
+	previous := s.restart
+	s.mu.Unlock()
+	finish := s.boundedControl(time.Now().Add(6 * time.Second))
+	err := workerPrepareRestart()
+	finish()
+	if err != nil {
+		log.Printf("gopm: restart unavailable: %v", err)
+		configError(w, http.StatusServiceUnavailable, "guardian is unavailable for restart")
+		return
+	}
 	id := make([]byte, 16)
 	if _, err := rand.Read(id); err != nil {
-		s.mu.Unlock()
 		configError(w, http.StatusInternalServerError, "could not allocate restart operation")
 		return
 	}
-	op := RestartOperation{ID: hex.EncodeToString(id), Generation: s.restart.Generation, Phase: "draining"}
+	op := RestartOperation{ID: hex.EncodeToString(id), Generation: previous.Generation, Phase: "draining"}
 	if listener != nil {
 		plan := *listener.PendingListen
 		plan.Armed = true
 		plan.OperationID = op.ID
 		listener.PendingListen = &plan
 		if err := s.configAPI.persistSettings(*listener); err != nil {
-			s.mu.Unlock()
 			configError(w, http.StatusInternalServerError, "could not arm listener handoff")
 			return
 		}
 	}
+	s.mu.Lock()
 	s.restart = op
 	s.draining = true
 	s.mu.Unlock()
-	if err := s.snapshotIntent(); err != nil {
-		s.failRestartLocked(op.ID, err)
-		configError(w, http.StatusInternalServerError, "could not save restart intent")
+	intent := s.desiredIntent()
+	if err := s.saveIntentOverrides(intent); err != nil {
+		s.abortRestartLocked(op.ID, err)
+		configError(w, http.StatusServiceUnavailable, "could not save restart intent")
 		return
 	}
 	configJSON(w, http.StatusAccepted, op)
-	go s.finishRestart(op.ID)
+	go s.finishRestart(op.ID, intent)
 }
 
-func (s *Supervisor) finishRestart(id string) {
-	fail := func(err error) {
+func (s *Supervisor) finishRestart(id string, intent map[string]bool) {
+	if err := s.drain(context.Background()); err != nil {
 		s.opMu.Lock()
 		defer s.opMu.Unlock()
-		s.failRestartLocked(id, err)
-	}
-	if err := s.drain(context.Background()); err != nil {
-		fail(err)
+		s.failCleanup(err)
+		s.disarmRestartListener(id)
 		return
 	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	s.mu.Lock()
 	s.restart.Phase = "handoff"
 	s.mu.Unlock()
-	if err := s.persistOperation(); err != nil {
-		fail(err)
+	finish := s.boundedControl(time.Now().Add(6 * time.Second))
+	defer finish()
+	err := s.persistOperation()
+	if err == nil {
+		err = workerRequestRestartOperation(id)
+	}
+	if err == nil {
 		return
 	}
-	// The intent snapshot already captures the state before draining.
-	if err := workerRequestRestartOperation(id); err != nil {
-		fail(err)
+	s.abortRestartLocked(id, err)
+	s.hookCtx, s.hookCancel = context.WithCancel(context.Background())
+	for _, p := range s.procs() {
+		if intent[p.Name] {
+			p.Operate(StartEvent)
+		}
 	}
 }
 
-func (s *Supervisor) failRestartLocked(id string, err error) {
-	s.failCleanup(err)
+// A failed handoff after successful cleanup is distinct from failed cleanup.
+// The worker can accept operations again, subject to Guardian ownership gates.
+func (s *Supervisor) abortRestartLocked(id string, err error) {
+	s.mu.Lock()
+	s.restart.Phase = "restart_aborted"
+	s.restart.Error = err.Error()
+	s.draining = false
+	s.mu.Unlock()
+	log.Printf("gopm: restart aborted: %v", err)
+	s.disarmRestartListener(id)
+}
+
+func (s *Supervisor) disarmRestartListener(id string) {
 	config := runtimeConfigSnapshot()
 	if s.configAPI == nil || config.PendingListen == nil || config.PendingListen.OperationID != id {
 		return

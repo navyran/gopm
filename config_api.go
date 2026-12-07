@@ -22,6 +22,7 @@ import (
 	"unicode"
 
 	"github.com/gorilla/mux"
+	"github.com/navyran/gopm/internal/log"
 	"github.com/navyran/gopm/internal/managedcmd"
 	"gopkg.in/yaml.v2"
 )
@@ -173,12 +174,33 @@ type configAPI struct {
 	path         string
 	instancePath string
 	records      map[string]appConfigRecord // protected by s.opMu, including settings writes
+	historyErr   error                      // protected by s.opMu after startup
 }
 
 func registerConfigAPI(r *mux.Router, s *Supervisor) error {
 	api := &configAPI{s: s, path: filepath.Join(s.ConfigDir, "app-config-history.yml"), instancePath: activeConfigPath}
 	if api.instancePath == "" {
 		api.instancePath = filepath.Join(s.ConfigDir, "config.yml")
+	}
+	s.configAPI = api
+	r.HandleFunc("/api/v1/settings", configAccess("", api.settings)).Methods(http.MethodGet, http.MethodPatch)
+	r.HandleFunc("/api/v1/settings/listener/validate", configAccess("", api.validateListener)).Methods(http.MethodPost)
+	r.HandleFunc("/api/v1/settings/listener/apply", configAccess("", api.applyListener)).Methods(http.MethodPost)
+	r.HandleFunc("/api/v1/apps", api.historyAccess("apps:register", api.createApp)).Methods(http.MethodPost)
+	r.HandleFunc("/api/v1/apps/{id}/config", api.historyAccess("apps:configure", api.app)).Methods(http.MethodGet, http.MethodPatch, http.MethodDelete)
+	r.HandleFunc("/api/v1/apps/{id}/config/apply", api.historyAccess("apps:configure", api.applyApp)).Methods(http.MethodPost)
+	r.HandleFunc("/api/v1/apps/{id}/config/history", api.historyAccess("apps:configure", api.appHistory)).Methods(http.MethodGet)
+	r.HandleFunc("/api/v1/apps/{id}/config/rollback", api.historyAccess("apps:configure", api.rollbackApp)).Methods(http.MethodPost)
+	r.HandleFunc("/api/v1/config/export", api.historyAccess("", api.export)).Methods(http.MethodGet)
+	r.HandleFunc("/api/v1/config/import/preview", configAccess("", api.importPreview)).Methods(http.MethodPost)
+	r.HandleFunc("/api/v1/config/import", configAccess("", api.importCommit)).Methods(http.MethodPost)
+	return api.loadHistory(true)
+}
+
+func (api *configAPI) loadHistory(startup bool) (historyErr error) {
+	defer func() { api.historyErr = historyErr }()
+	if api.s.programLoadErr != nil {
+		return errors.New("application configuration history unavailable until programs.yml is repaired")
 	}
 	api.records = make(map[string]appConfigRecord)
 	if data, err := os.ReadFile(api.path); err == nil {
@@ -191,37 +213,40 @@ func registerConfigAPI(r *mux.Router, s *Supervisor) error {
 	if api.records == nil {
 		api.records = make(map[string]appConfigRecord)
 	}
-	if err := api.restoreInterruptedConfig(); err != nil {
-		return err
+	if startup {
+		if err := api.restoreInterruptedConfig(); err != nil {
+			return err
+		}
 	}
 	if err := api.reconcileEffective(); err != nil {
 		return errors.New("could not persist current application configuration versions")
 	}
-	r.HandleFunc("/api/v1/apps", configAccess("apps:register", api.createApp)).Methods(http.MethodPost)
-	r.HandleFunc("/api/v1/apps/{id}/config", configAccess("apps:configure", api.app)).Methods(http.MethodGet, http.MethodPatch, http.MethodDelete)
-	r.HandleFunc("/api/v1/apps/{id}/config/apply", configAccess("apps:configure", api.applyApp)).Methods(http.MethodPost)
-	r.HandleFunc("/api/v1/apps/{id}/config/history", configAccess("apps:configure", api.appHistory)).Methods(http.MethodGet)
-	r.HandleFunc("/api/v1/apps/{id}/config/rollback", configAccess("apps:configure", api.rollbackApp)).Methods(http.MethodPost)
-	r.HandleFunc("/api/v1/settings", configAccess("", api.settings)).Methods(http.MethodGet, http.MethodPatch)
-	r.HandleFunc("/api/v1/settings/listener/validate", configAccess("", api.validateListener)).Methods(http.MethodPost)
-	r.HandleFunc("/api/v1/settings/listener/apply", configAccess("", api.applyListener)).Methods(http.MethodPost)
-	r.HandleFunc("/api/v1/config/export", configAccess("", api.export)).Methods(http.MethodGet)
-	r.HandleFunc("/api/v1/config/import/preview", configAccess("", api.importPreview)).Methods(http.MethodPost)
-	r.HandleFunc("/api/v1/config/import", configAccess("", api.importCommit)).Methods(http.MethodPost)
-	s.configAPI = api
 	return nil
+}
+
+func (api *configAPI) historyAccess(scope string, handler http.HandlerFunc) http.HandlerFunc {
+	return configAccess(scope, func(w http.ResponseWriter, r *http.Request) {
+		api.s.opMu.Lock()
+		err := api.historyErr
+		api.s.opMu.Unlock()
+		if err != nil {
+			configError(w, http.StatusServiceUnavailable, "application configuration history is unavailable")
+			return
+		}
+		handler(w, r)
+	})
 }
 
 // appConfigVersions is used by the application status endpoints.
 func (s *Supervisor) appConfigVersions(id string) (saved, running uint64) {
-	if s.configAPI == nil {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if s.configAPI == nil || s.configAPI.historyErr != nil {
 		if _, exists := s.getProcess(id); exists {
 			return 1, 1
 		}
 		return 0, 0
 	}
-	s.opMu.Lock()
-	defer s.opMu.Unlock()
 	rec := s.configAPI.record(id)
 	return rec.latest().Version, rec.Running
 }
@@ -849,9 +874,7 @@ func (api *configAPI) deleteApp(w http.ResponseWriter, id string, rec appConfigR
 			return
 		}
 		if err := api.s.snapshotIntent(); err != nil {
-			api.s.failCleanup(err)
-			configError(w, http.StatusInternalServerError, "application removed but recovery state could not be saved")
-			return
+			log.Printf("gopm: could not save runtime intent after removing application: %v", err)
 		}
 	}
 	deleted.endApply()
@@ -993,15 +1016,13 @@ func (api *configAPI) setEffective(old, next *Program) string {
 			restored, _ := api.s.getProcess(next.Name)
 			restored.Operate(StartEvent)
 			if err := api.s.snapshotIntent(); err != nil {
-				api.s.failCleanup(err)
-				return "application startup failed and recovery state could not be saved"
+				log.Printf("gopm: could not save runtime intent after restoring application configuration: %v", err)
 			}
 			return "application did not start with the saved configuration; previous version restored"
 		}
 	}
 	if err := api.s.snapshotIntent(); err != nil {
-		api.s.failCleanup(err)
-		return "configuration applied but recovery state could not be saved"
+		log.Printf("gopm: could not save runtime intent after applying application configuration: %v", err)
 	}
 	return ""
 }
@@ -1426,6 +1447,10 @@ func (api *configAPI) importConfig(w http.ResponseWriter, r *http.Request, previ
 		return
 	}
 	defer api.s.opMu.Unlock()
+	if api.historyErr != nil && bundle.Programs != nil && (preview || req.Resource != "settings") {
+		configError(w, http.StatusServiceUnavailable, "application configuration history is unavailable")
+		return
+	}
 	changes := api.importChanges(bundle)
 	result := map[string]any{"apps": changes}
 	if preview {

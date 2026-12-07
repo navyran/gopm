@@ -450,8 +450,15 @@ func TestConfigAPIListenerDisarmsRejectedGuardianHandoff(t *testing.T) {
 	candidate.Close()
 	payload := configTestJSON(t, map[string]any{"version": 1, "address": address})
 	configTestDo(t, router, "PATCH", "/api/v1/settings", payload, http.StatusOK)
+	parent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/prepare-restart" {
+			http.Error(w, "ledger failed after preparation", http.StatusInternalServerError)
+		}
+	}))
+	t.Cleanup(parent.Close)
 	t.Setenv("GOPM_WORKER", "1")
-	t.Setenv("GOPM_GUARDIAN_ADDR", "")
+	t.Setenv("GOPM_GUARDIAN_ADDR", strings.TrimPrefix(parent.URL, "http://"))
+	t.Setenv("GOPM_GUARDIAN_TOKEN", strings.Repeat("a", 64))
 	configTestDo(t, router, "POST", "/api/v1/settings/listener/apply", `{"version":2}`, http.StatusAccepted)
 	until := time.Now().Add(3 * time.Second)
 	for time.Now().Before(until) {
@@ -461,14 +468,13 @@ func TestConfigAPIListenerDisarmsRejectedGuardianHandoff(t *testing.T) {
 			if err != nil || persisted.PendingListen == nil || persisted.PendingListen.OperationID != "" || persisted.PendingListen.Armed {
 				t.Fatalf("could not read the disarmed plan from disk: %v", err)
 			}
-			s.mu.Lock()
-			phase := s.restart.Phase
-			// The fixture's final Close must not report the expected failure again.
-			s.restart = RestartOperation{}
-			s.mu.Unlock()
-			if phase != "restart_failed" {
-				t.Fatalf("expected restart_failed, got %q", phase)
+			s.mu.RLock()
+			phase, draining := s.restart.Phase, s.draining
+			s.mu.RUnlock()
+			if phase != "restart_aborted" || draining {
+				t.Fatalf("rejected handoff left phase %q and draining=%v", phase, draining)
 			}
+			configTestDo(t, router, "POST", "/api/v1/apps", `{"appId":"after-abort","command":"not-launched"}`, http.StatusCreated)
 			return
 		}
 		time.Sleep(10 * time.Millisecond)

@@ -125,15 +125,22 @@ func TestProductResumeAfterFullShutdown(t *testing.T) {
 		} `json:"program"`
 		Status string `json:"status"`
 	}
-	if err := json.Unmarshal(call(resumed, "GET", "/api/programs"), &status); err != nil {
-		t.Fatal(err)
-	}
-	states := map[string]string{}
-	for _, item := range status {
-		states[item.Program.Name] = item.Status
-	}
-	if states["alpha"] != "running" || states["beta"] != "stopped" {
-		t.Fatalf("resume ignored saved intent: %v", states)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if err := json.Unmarshal(call(resumed, "GET", "/api/programs"), &status); err != nil {
+			t.Fatal(err)
+		}
+		states := map[string]string{}
+		for _, item := range status {
+			states[item.Program.Name] = item.Status
+		}
+		if states["alpha"] == "running" && states["beta"] == "stopped" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("resume ignored saved intent: %v", states)
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
 	actual, err := os.ReadFile(programPath)
 	if err != nil || !bytes.Equal(actual, programs) {

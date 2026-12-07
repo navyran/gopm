@@ -101,14 +101,14 @@ func registerAppAPI(r *mux.Router, s *Supervisor) error {
 		jobCancel:  make(map[string]context.CancelFunc),
 		logStreams: make(chan struct{}, 16),
 	}
+	r.HandleFunc("/api/v1/apps", a.listApps).Methods(http.MethodGet)
+	r.HandleFunc("/api/v1/apps/{id}", a.getApp).Methods(http.MethodGet)
+	r.HandleFunc("/api/v1/apps/{id}/logs", a.getLogs).Methods(http.MethodGet)
 	if err := a.loadRecords(); err != nil {
 		return fmt.Errorf("load application execution records: %w", err)
 	}
-	r.HandleFunc("/api/v1/apps", a.listApps).Methods(http.MethodGet)
-	r.HandleFunc("/api/v1/apps/{id}", a.getApp).Methods(http.MethodGet)
 	r.HandleFunc("/api/v1/apps/{id}/actions/{action}", a.submitAction).Methods(http.MethodPost)
 	r.HandleFunc("/api/v1/operations/{id}", a.getOperation).Methods(http.MethodGet)
-	r.HandleFunc("/api/v1/apps/{id}/logs", a.getLogs).Methods(http.MethodGet)
 	r.HandleFunc("/api/v1/apps/{id}/jobs", a.submitJob).Methods(http.MethodPost)
 	r.HandleFunc("/api/v1/jobs/{id}", a.getJob).Methods(http.MethodGet)
 	r.HandleFunc("/api/v1/jobs/{id}/cancel", a.cancelJob).Methods(http.MethodPost)
@@ -492,7 +492,7 @@ func (a *appAPI) runActions(appID string) {
 		record := a.records[item.id]
 		a.mu.Unlock()
 		if started {
-			state, detail := a.executeActionLocked(record, item.process)
+			state, detail := a.executeActionLocked(&record, item.process)
 			a.mu.Lock()
 			a.finishRecordLocked(record, state, detail)
 			a.mu.Unlock()
@@ -505,7 +505,7 @@ func (a *appAPI) runActions(appID string) {
 	}
 }
 
-func (a *appAPI) executeActionLocked(record appExecutionRecord, p *Process) (string, string) {
+func (a *appAPI) executeActionLocked(record *appExecutionRecord, p *Process) (string, string) {
 	s := a.s
 	if s.isDraining() {
 		return "interrupted", "server is draining"
@@ -517,12 +517,7 @@ func (a *appAPI) executeActionLocked(record appExecutionRecord, p *Process) (str
 		return "failed", "application webhook is running"
 	}
 	running := record.Action != "stop"
-	if err := s.saveIntentOverrides(map[string]bool{record.AppID: running}); err != nil {
-		if running {
-			return "failed", "could not save running intent"
-		}
-		return "failed", "could not save stopped intent"
-	}
+	record.PersistenceError = s.saveActionIntent(record.AppID, running)
 	if !running {
 		s.mu.Lock()
 		if _, busy := s.hookDesired[record.AppID]; busy {
@@ -780,6 +775,9 @@ func withEncodedLogSecrets(secrets [][]byte) [][]byte {
 func (s *Supervisor) logSecretsLocked(p *Process) ([][]byte, error) {
 	programs := []Program{p.configuredProgram()}
 	if s.configAPI != nil {
+		if s.configAPI.historyErr != nil {
+			return nil, errors.New("application configuration history unavailable for log redaction")
+		}
 		for _, revision := range s.configAPI.records[p.Name].History {
 			if revision.Program != nil {
 				programs = append(programs, *revision.Program)

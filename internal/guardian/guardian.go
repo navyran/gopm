@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -53,6 +54,7 @@ type UnverifiedGeneration struct {
 	Generation  uint64      `json:"generation"`
 	OperationID string      `json:"operationId,omitempty"`
 	Owners      []Ownership `json:"owners,omitempty"`
+	RecordedAt  *time.Time  `json:"recordedAt,omitempty"`
 }
 type request struct {
 	Generation  uint64
@@ -61,17 +63,23 @@ type request struct {
 	OperationID string
 }
 type server struct {
-	mu     sync.Mutex
-	frozen bool
-	owners map[int]Ownership
-	probe  string
-	worker int
-	state  State
-	path   string
-	events chan string
+	mu              sync.Mutex
+	frozen          bool
+	serving         bool
+	owners          map[int]Ownership
+	probe           string
+	worker          int
+	state           State
+	path            string
+	events          chan string
+	ledgerErr       error // An unreadable ledger that could not be preserved elsewhere.
+	startupWriteErr error
 }
 
 func (s *server) save() error {
+	if s.ledgerErr != nil {
+		return s.ledgerErr
+	}
 	s.state.Owners = nil
 	for _, o := range s.owners {
 		s.state.Owners = append(s.state.Owners, o)
@@ -147,8 +155,9 @@ func (s *server) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		s.owners[own.PID] = own
 		if e = s.save(); e != nil {
-			s.frozen = true
-			http.Error(w, e.Error(), 500)
+			delete(s.owners, own.PID)
+			closeOwner(own)
+			http.Error(w, "could not persist child ownership", 500)
 			return
 		}
 	case "/release":
@@ -161,26 +170,43 @@ func (s *server) handle(w http.ResponseWriter, r *http.Request) {
 			closeOwner(own)
 			delete(s.owners, q.Owner.PID)
 		}
-	case "/ready":
-		u, e := net.ResolveTCPAddr("tcp", q.Probe)
-		if e != nil || u.IP == nil || !u.IP.IsLoopback() || u.Port == 0 {
-			http.Error(w, "loopback probe required", 400)
-			return
+	case "/serving", "/ready":
+		if r.URL.Path == "/ready" {
+			u, e := net.ResolveTCPAddr("tcp", q.Probe)
+			if e != nil || u.IP == nil || !u.IP.IsLoopback() || u.Port == 0 {
+				http.Error(w, "loopback probe required", 400)
+				return
+			}
+			s.probe = "http://" + q.Probe
 		}
-		s.probe = "http://" + q.Probe
-	case "/restart", "/shutdown":
+		s.serving = true
+		if s.startupWriteErr != nil {
+			log.Print("guardian: could not persist startup ledger; process launches still require recorded ownership")
+			s.startupWriteErr = nil
+		}
+	case "/prepare-restart", "/restart", "/shutdown":
 		if s.frozen {
 			http.Error(w, "generation frozen", 409)
 			return
 		}
-		s.frozen = true
-		if q.OperationID != "" {
-			s.state.OperationID = q.OperationID
-		}
-		if e := s.save(); e != nil {
-			http.Error(w, e.Error(), 500)
+		if r.URL.Path == "/prepare-restart" {
+			if e := s.save(); e != nil {
+				http.Error(w, "guardian ledger is unavailable for restart", 500)
+			}
 			return
 		}
+		if r.URL.Path == "/restart" {
+			previous := s.state.OperationID
+			if q.OperationID != "" {
+				s.state.OperationID = q.OperationID
+			}
+			if e := s.save(); e != nil {
+				s.state.OperationID = previous
+				http.Error(w, "could not persist guardian restart", 500)
+				return
+			}
+		}
+		s.frozen = true
 		select {
 		case s.events <- r.URL.Path:
 		default:
@@ -231,7 +257,7 @@ func Run(ctx context.Context, config string, p Policy) error {
 }
 
 // Resume starts with the saved runtime intent when the previous generation was
-// cleaned up. Startup after an unclean exit defers program launches to operators.
+// cleaned up. An unclean exit uses fresh intent and checks historical ownership.
 func Resume(ctx context.Context, config string, p Policy) error {
 	return run(ctx, config, p, true)
 }
@@ -267,28 +293,59 @@ func run(ctx context.Context, config string, p Policy, initialRecovery bool) err
 		return e
 	}
 	s := &server{owners: make(map[int]Ownership), path: path, events: make(chan string, 1)}
-	if b, e := os.ReadFile(path); e == nil {
-		if e = json.Unmarshal(b, &s.state); e != nil {
-			return e
+	var startupWarnings []string
+	var recordedAt *time.Time
+	if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
+		stamp := info.ModTime()
+		recordedAt = &stamp
+		data, err := os.ReadFile(path)
+		var state *State
+		if err == nil {
+			err = json.Unmarshal(data, &state)
 		}
-		// A legacy ledger uses Dirty for the active generation. A recovery ledger
-		// keeps Dirty set for historical records even after a clean shutdown.
-		if s.state.Dirty && (s.state.ActiveDirty || len(s.state.Unverified) == 0) {
-			s.state.Unverified = append(s.state.Unverified, UnverifiedGeneration{
-				Generation:  s.state.Generation,
-				OperationID: s.state.OperationID,
-				Owners:      s.state.Owners,
-			})
-			s.state.OperationID = ""
-			s.state.RecoveryID = rand.Text()
-			initialRecovery = false
+		if err == nil && state != nil {
+			s.state = *state
+		} else {
+			recordedAt = nil
+			s.state = State{Dirty: true}
+			startupWarnings = append(startupWarnings, "could not read guardian ledger; starting with fresh ownership records")
+			// Leave the original path in place until save atomically replaces
+			// it. Another crash here must still encounter a damaged ledger.
+			if err := os.Link(path, path+".unreadable-"+rand.Text()); err != nil {
+				s.ledgerErr = err
+			}
 		}
-		if len(s.state.Unverified) > 0 && !validRecoveryID(s.state.RecoveryID) {
-			s.state.RecoveryID = rand.Text()
-			initialRecovery = false
+	} else if !os.IsNotExist(err) {
+		s.state = State{Dirty: true}
+		s.ledgerErr = errors.New("guardian ledger is inaccessible or not a regular file")
+		startupWarnings = append(startupWarnings, "could not read guardian ledger; original state retained")
+	}
+	// A legacy ledger uses Dirty for the active generation. A recovery ledger
+	// keeps Dirty set for historical records even after a clean shutdown.
+	if s.state.Dirty && (s.state.ActiveDirty || len(s.state.Unverified) == 0) {
+		s.state.Unverified = append(s.state.Unverified, UnverifiedGeneration{
+			Generation:  s.state.Generation,
+			OperationID: s.state.OperationID,
+			Owners:      s.state.Owners,
+			RecordedAt:  recordedAt,
+		})
+		s.state.OperationID = ""
+		s.state.RecoveryID = rand.Text()
+		initialRecovery = false
+	}
+	if len(s.state.Unverified) > 0 && !validRecoveryID(s.state.RecoveryID) {
+		s.state.RecoveryID = rand.Text()
+		initialRecovery = false
+	}
+	deferAutostart := false
+	for i := range s.state.Unverified {
+		historical := &s.state.Unverified[i]
+		// Older versions omitted the original timestamp. The ledger write
+		// time is an upper bound for the age of any recorded owners.
+		if historical.RecordedAt == nil && len(historical.Owners) > 0 {
+			historical.RecordedAt = recordedAt
 		}
-	} else if !os.IsNotExist(e) {
-		return e
+		deferAutostart = deferAutostart || !historicalOwnersGone(*historical)
 	}
 	t, e := token()
 	if e != nil {
@@ -303,14 +360,9 @@ func run(ctx context.Context, config string, p Policy, initialRecovery bool) err
 	go hs.Serve(l)
 	ctx, cancel := signal.NotifyContext(ctx, shutdownSignals()...)
 	defer cancel()
-	var restarts []time.Time
-	for _, at := range s.state.Restarts {
-		if time.Since(at) < p.Window {
-			restarts = append(restarts, at)
-		}
-	}
-	if len(restarts) > 0 && len(restarts) >= p.MaxRestarts {
-		return errors.New("guardian: persistent restart budget exhausted")
+	restarts := recentRestarts(s.state.Restarts, p.Window, time.Now())
+	if len(restarts) >= p.MaxRestarts {
+		startupWarnings = append(startupWarnings, "guardian restart budget exhausted; starting the worker with automatic retries limited by the existing budget")
 	}
 	recovery := initialRecovery
 	recoveryID := ""
@@ -323,15 +375,15 @@ func run(ctx context.Context, config string, p Policy, initialRecovery bool) err
 		s.state.Dirty = true
 		s.state.ActiveDirty = recoveryID != ""
 		s.frozen = true
+		s.serving = false
 		s.probe = ""
-		e = s.save()
+		_ = s.save() // The worker stays available if both startup writes fail.
 		g, op := s.state.Generation, s.state.OperationID
 		s.mu.Unlock()
-		if e != nil {
-			return e
-		}
 		cmd := exec.Command(exe, "--conf", config, "start-server", "-f")
 		cmd.Env = workerEnv(l.Addr().String(), t, g, op, recovery, recoveryID)
+		cmd.Env = append(cmd.Env, "GOPM_GUARDIAN_STARTUP_WARNINGS="+strings.Join(startupWarnings, "\n"),
+			"GOPM_GUARDIAN_DEFER_AUTOSTART="+strconv.FormatBool(deferAutostart))
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 		// Worker itself is contained before its first instruction on Windows.
@@ -342,13 +394,10 @@ func run(ctx context.Context, config string, p Policy, initialRecovery bool) err
 		s.mu.Lock()
 		s.worker = cmd.Process.Pid
 		s.owners[own.PID] = own
-		e = s.save()
-		s.frozen = e != nil
+		s.startupWriteErr = s.save()
+		s.frozen = false
 		s.mu.Unlock()
-		if e == nil {
-			e = resumeWorker(cmd, own)
-		}
-		if e != nil {
+		if e = resumeWorker(cmd, own); e != nil {
 			s.mu.Lock()
 			s.frozen = true
 			s.mu.Unlock()
@@ -361,6 +410,7 @@ func run(ctx context.Context, config string, p Policy, initialRecovery bool) err
 		go func() { done <- cmd.Wait() }()
 		started := time.Now()
 		failures := 0
+		budgetWarning := false
 		reason := ""
 		exited := false
 		ticker := time.NewTicker(p.Interval)
@@ -381,16 +431,28 @@ func run(ctx context.Context, config string, p Policy, initialRecovery bool) err
 					continue
 				}
 				s.mu.Lock()
-				probe := s.probe
+				probe, serving := s.probe, s.serving
 				s.mu.Unlock()
+				// A worker that bound its management socket can retry probe
+				// registration. A worker stalled before binding is still replaced.
+				if probe == "" && serving {
+					continue
+				}
 				if probe == "" || ping(ctx, probe, t, p.Timeout) != nil {
 					failures++
 				} else {
 					failures = 0
 				}
 				if failures >= p.Failures {
-					reason = "/unhealthy"
-					break monitor
+					restarts = recentRestarts(restarts, p.Window, time.Now())
+					if len(restarts) < p.MaxRestarts {
+						reason = "/unhealthy"
+						break monitor
+					}
+					if !budgetWarning {
+						log.Print("guardian: restart budget exhausted; keeping the current worker available while waiting for capacity")
+						budgetWarning = true
+					}
 				}
 			}
 		}
@@ -419,19 +481,19 @@ func run(ctx context.Context, config string, p Policy, initialRecovery bool) err
 		e = s.save()
 		s.mu.Unlock()
 		if e != nil {
-			return e
+			log.Print("guardian: could not persist ledger after cleaning up the worker")
 		}
 		if reason == "/shutdown" {
 			return nil
 		}
-		now := time.Now()
-		kept := restarts[:0]
-		for _, at := range restarts {
-			if now.Sub(at) < p.Window {
-				kept = append(kept, at)
-			}
+		recovery = true
+		// An authenticated manual handoff has already persisted its operation
+		// and completed cleanup. Only automatic replacements consume budget.
+		if reason == "/restart" {
+			continue
 		}
-		restarts = kept
+		now := time.Now()
+		restarts = recentRestarts(restarts, p.Window, now)
 		if len(restarts) >= p.MaxRestarts {
 			return errors.New("guardian: restart budget exhausted")
 		}
@@ -441,9 +503,8 @@ func run(ctx context.Context, config string, p Policy, initialRecovery bool) err
 		e = s.save()
 		s.mu.Unlock()
 		if e != nil {
-			return e
+			log.Print("guardian: could not persist restart budget; keeping the budget in memory")
 		}
-		recovery = true
 		delay := p.Backoff
 		for i := 1; i < len(restarts) && delay < 30*time.Second; i++ {
 			delay *= 2
@@ -458,6 +519,16 @@ func run(ctx context.Context, config string, p Policy, initialRecovery bool) err
 		}
 	}
 }
+func recentRestarts(restarts []time.Time, window time.Duration, now time.Time) []time.Time {
+	kept := restarts[:0:0]
+	for _, at := range restarts {
+		if now.Sub(at) < window {
+			kept = append(kept, at)
+		}
+	}
+	return kept
+}
+
 func (s *server) cleanup(timeout time.Duration) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -19,7 +20,9 @@ var assignJob = kernel.NewProc("AssignProcessToJobObject")
 var terminateJob = kernel.NewProc("TerminateJobObject")
 var queryJob = kernel.NewProc("QueryInformationJobObject")
 var duplicateHandle = kernel.NewProc("DuplicateHandle")
-var resumeProcess = syscall.NewLazyDLL("ntdll.dll").NewProc("NtResumeProcess")
+var ntdll = syscall.NewLazyDLL("ntdll.dll")
+var resumeProcess = ntdll.NewProc("NtResumeProcess")
+var querySystemInformation = ntdll.NewProc("NtQuerySystemInformation")
 
 type jobLimits struct {
 	Time1, Time2                             int64
@@ -146,5 +149,29 @@ func emptyOwner(o Ownership) (bool, error) {
 	}
 	return a.Active == 0, nil
 }
+func historicalOwnersGone(generation UnverifiedGeneration) bool {
+	// Old Job handles belong to another process. A leader PID alone cannot
+	// account for its descendants. A system reboot clears the entire Job.
+	if generation.RecordedAt == nil {
+		return false
+	}
+	bootTime, ok := systemBootTime()
+	return ok && generation.RecordedAt.Before(bootTime)
+}
+
+func systemBootTime() (time.Time, bool) {
+	// SystemTimeOfDayInformation returns the kernel's boot FILETIME as
+	// its first field, without the rounding of a wall clock minus uptime.
+	const systemTimeOfDayInformation = 3
+	var info [6]uint64
+	var size uint32
+	status, _, _ := querySystemInformation.Call(systemTimeOfDayInformation, uintptr(unsafe.Pointer(&info)), unsafe.Sizeof(info), uintptr(unsafe.Pointer(&size)))
+	if status != 0 || size < 8 || info[0] == 0 {
+		return time.Time{}, false
+	}
+	bootTime := windows.Filetime{LowDateTime: uint32(info[0]), HighDateTime: uint32(info[0] >> 32)}
+	return time.Unix(0, bootTime.Nanoseconds()), true
+}
+
 func closeOwner(o Ownership)       { syscall.CloseHandle(syscall.Handle(o.JobHandle)) }
 func shutdownSignals() []os.Signal { return []os.Signal{os.Interrupt} }

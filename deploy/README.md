@@ -26,9 +26,9 @@ guardian 在 worker 挂起期间先分配带 KILL_ON_JOB_CLOSE 的 Job 再恢复
 
 ## 崩溃与重启恢复
 
-配置文件旁的 `.guardian.json` 记录代数、operationId、进程归属和重启预算，`.guardian.json.lock` 是系统实例锁。发现上一次退出未完成清理时，gopm 将旧进程归属保存在账本的 `unverifiedGenerations`，并启动新的受管 worker。首次启动跳过自动拉起，授权用户仍可手动启停应用和执行任务。新一代只控制自己登记的进程。管理接口 `/api/diagnostics` 的 `ownershipReviewPending` 表示旧归属仍待核实。
+配置文件旁的 `.guardian.json` 记录代数、operationId、进程归属和重启预算，`.guardian.json.lock` 是系统实例锁。遇到上一次退出未完成清理时，GoPM 保留 `unverifiedGenerations` 中的历史归属并启动新 worker，管理端开始监听后记录告警。确认旧进程容器已消失后，正常冷启动按 `start_auto` 拉起应用。归属仍不确定时，授权用户可手动启停应用和执行任务。新 worker 只控制当前代登记的进程，管理接口 `/api/diagnostics` 的 `ownershipReviewPending` 显示是否还需核实旧归属。
 
-恢复期间保留原有 `runtime.json`，手动启停状态另存在 `runtime-recovery-<recoveryId>.json`。当前 worker 清理完成后，历史记录仍保留，`dirty` 仍为真。恢复正常冷启动前，先停止 gopm，核实旧 worker 及进程组或 Job 已退出，再备份并移走账本。Windows 上单个 PID 消失不足以证明整个 Job 或进程树已清理。预算在账本中持久保留，默认 5 分钟最多 5 次替换。
+恢复期间保留原有 `runtime.json`，当前代的运行意图另存至 `runtime-recovery-<recoveryId>.json`。清理完成后，账本仍保留历史记录。Windows 根据账本时间和系统启动时间识别已完成的重启。单个 PID 消失无法证明整个 Job 已清理。损坏的账本会尝试保留为 `.unreadable-*`，账本无法写入时管理面仍可用，启动新的受管进程仍需记录其归属。重启预算继续限制同一 Guardian 的自动替换，默认 5 分钟最多 5 次。每次显式启动都会尝试启动首个 worker。手动重启独立于自动预算，并在排空应用前检查是否能保存 Guardian 账本及运行快照。
 
 正常重启的业务期望集合由配置目录内的 `runtime.json` 保存。worker 在请求替换前完成排空事务并传入 operationId，新 worker 通过 `GOPM_GENERATION` 与 `GOPM_OPERATION_ID` 关联进度。冷启动按 `start_auto` 启动，同一 guardian 内换代或显式 `--resume` 按快照恢复，手工停止的程序保持停止。快照缺失、损坏、记录清理失败或配置哈希不匹配时，管理页照常提供服务，跳过自动启动并记录原因。单个程序启动失败时，gopm 日志会标明程序名和可用的系统错误码或退出码，程序输出仍可在各自日志中查看。
 
